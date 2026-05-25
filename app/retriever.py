@@ -1,9 +1,11 @@
 """
-retriever.py — hybrid retrieval pipeline (vector + BM25 → RRF → reranker).
+retriever.py — hybrid retrieval pipeline (vector + BM25 → RRF → dedup → reranker).
 
 Key design decisions:
   - BM25 index and corpus are loaded ONCE at startup (not per query)
   - CrossEncoder reranker is loaded ONCE at startup (no cold-start penalty)
+  - ResultDeduplicator runs before reranking to avoid wasting reranker slots
+  - Fallback: if all reranker scores are below _THRESHOLD, return top-1 RRF hit
   - Pure retrieval: no LLM calls, no I/O side-effects
   - Returns a list of Hit dicts for context.py to consume
 """
@@ -16,6 +18,7 @@ from typing import Any
 
 from llama_index.core.schema import TextNode
 
+from app.deduplication import ResultDeduplicator
 from app.indexer import BM25_CORPUS_FILE, BM25_INDEX_FILE, load_parents
 
 
@@ -29,7 +32,6 @@ _THRESHOLD    = 0.001
 
 
 # ── BM25 tokenizer ────────────────────────────────────────────────────────────
-# Uses NLTK stemming + stopwords if available; falls back to simple split.
 def _make_tokenizer():
     try:
         from nltk.stem import PorterStemmer
@@ -53,6 +55,8 @@ def _make_tokenizer():
 
 
 tokenize = _make_tokenizer()
+
+_deduplicator = ResultDeduplicator(similarity_threshold=0.85)
 
 
 # ── Internal helpers ──────────────────────────────────────────────────────────
@@ -108,27 +112,30 @@ class HybridRetriever:
 
         # If query mentions a specific filename, filter to that file only
         q_lower = query.lower()
-        
-        # Collect all known source filenames from hits
         known_sources = {
             (h.get("source") or "").lower().replace(".pdf", "").replace(" ", "")
             for h in merged if h.get("source")
         }
-        
-        # Check if any known source name appears in the query
         matched_source = None
         for src in known_sources:
             if src in q_lower.replace(" ", "").replace(".pdf", ""):
                 matched_source = src
                 break
-        
         if matched_source:
             merged = [
                 h for h in merged
                 if (h.get("source") or "").lower().replace(".pdf", "").replace(" ", "") == matched_source
             ]
 
-        return self._rerank(query, merged)
+        # ── Dedup before reranking so we don't waste reranker slots ──────────
+        # Keep the pre-dedup list as fallback candidate pool (top-1 by RRF rank)
+        rrf_top = merged[0] if merged else None
+        dedup_result = _deduplicator.deduplicate(merged)
+        deduped = dedup_result.unique_hits
+        if dedup_result.merged_count:
+            print(f"[DEDUP] Removed {dedup_result.merged_count} duplicate(s) before reranking.")
+
+        return self._rerank(query, deduped, fallback=rrf_top)
 
     # ── Vector retrieval ──────────────────────────────────────────────────────
 
@@ -211,15 +218,35 @@ class HybridRetriever:
 
     # ── Reranking ─────────────────────────────────────────────────────────────
 
-    def _rerank(self, query: str, hits: list[dict]) -> list[dict]:
+    def _rerank(self, query: str, hits: list[dict], fallback: dict | None = None) -> list[dict]:
+        if not hits:
+            # Nothing survived dedup (shouldn't happen, but be safe)
+            return [fallback] if fallback else []
+
         raw = self._reranker.predict([[query, h["text"]] for h in hits])
         scored = sorted(
             [{**h, "score": _sigmoid(s)} for h, s in zip(hits, raw)],
             key=lambda h: h["score"],
             reverse=True,
         )[:_RERANK_TOP_K]
+
         # ── DEBUG ──
         for h in scored:
             print(f"[RERANK] score={h['score']:.3f} src={h.get('source')} text={h['text'][:60]!r}")
         # ── END DEBUG ──
-        return [h for h in scored if h["score"] >= _THRESHOLD]
+
+        above_threshold = [h for h in scored if h["score"] >= _THRESHOLD]
+
+        if above_threshold:
+            return above_threshold
+
+        # ── Fallback: all scores were below threshold ─────────────────────────
+        # Return the top-1 RRF hit so the LLM always has *something* to work
+        # with, rather than triggering the "no results" gate in chat.py.
+        # The gate message ("This information is not in your documents") is
+        # reserved for cases where retrieval truly found nothing at all.
+        if fallback:
+            print(f"[RERANK] All scores below threshold — using RRF fallback: {fallback.get('source')!r}")
+            return [fallback]
+
+        return []

@@ -5,6 +5,7 @@ Responsibilities:
   - Track the last meaningful topic for query expansion
   - Wrap LlamaIndex ChatMemoryBuffer
   - Expand short/vague follow-up queries with the saved topic
+  - Verify that expansion actually adds new information before applying it
 """
 import os
 from llama_index.core.llms import ChatMessage, MessageRole
@@ -39,6 +40,24 @@ def _is_vague(question: str) -> bool:
     return len(_content_words(question)) < _VAGUE_THRESHOLD
 
 
+def _expansion_adds_value(question: str, topic: str) -> bool:
+    """
+    Return True only if appending `topic` to `question` introduces at least one
+    content word that is not already present in the question.
+
+    Without this check, a topic like "budget" appended to "what is the budget"
+    produces "what is the budget budget" — no new signal, just noise.
+
+    Examples:
+      question="tell me more", topic="budget allocation"  → True  (new words)
+      question="what about budget", topic="budget"        → False (no new words)
+      question="hm", topic="Q3 budget allocation"        → True  (all new)
+    """
+    question_words = set(_content_words(question))
+    topic_words    = set(_content_words(topic))
+    return bool(topic_words - question_words)
+
+
 class ConversationMemory:
     """Holds chat history buffer + last topic for query expansion."""
 
@@ -50,10 +69,21 @@ class ConversationMemory:
     # ── Public API ────────────────────────────────────────────────────────────
 
     def expand_query(self, question: str) -> str:
-        """Append saved topic to short/vague follow-ups."""
-        if self._last_topic and _is_vague(question):
-            return f"{question} {self._last_topic}"
-        return question
+        """
+        Append saved topic to short/vague follow-ups — but only when the
+        topic actually adds new content words not already in the question.
+        """
+        if not self._last_topic:
+            return question
+
+        if not _is_vague(question):
+            return question
+
+        if not _expansion_adds_value(question, self._last_topic):
+            # Topic would be redundant — skip expansion to avoid noisy queries
+            return question
+
+        return f"{question} {self._last_topic}"
 
     def update(self, question: str) -> None:
         """Save topic from the *original* question (before expansion)."""
