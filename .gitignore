@@ -1,0 +1,7 @@
+storage/
+my_folder/
+tracked_files.json
+.env
+__pycache__/
+*.pyc
+venv/

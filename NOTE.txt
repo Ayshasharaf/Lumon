@@ -1,0 +1,1503 @@
+
+
+================================================================================
+FILE: main.py
+================================================================================
+
+import sys
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else "web"
+
+    if mode == "cli":
+        from cli import main as cli_main
+        cli_main()
+
+    elif mode == "web":
+        import uvicorn
+        print("Starting LocalLens Web UI...")
+        print("Open http://localhost:8000 in your browser")
+        uvicorn.run(
+            "app.api:app",
+            host="0.0.0.0",
+            port=8000,
+            reload=False
+        )
+
+    else:
+        print("Usage:")
+        print("  python main.py web   ← start web UI")
+        print("  python main.py cli   ← start terminal chat")
+
+
+if __name__ == "__main__":
+    main()
+
+
+================================================================================
+FILE: app\api.py
+================================================================================
+
+import os
+import shutil
+import traceback
+
+from fastapi import FastAPI, UploadFile, File
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from app.indexer import load_or_create_index, sync_new_files, FOLDER
+from app.chat import build_chat_engine, ask
+import app.chat as _chat_module
+from app.watcher import start_watcher
+
+app = FastAPI(title="Lumon")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.mount("/ui", StaticFiles(directory="ui"), name="ui")
+
+index    = None
+engine   = None
+observer = None
+
+
+@app.on_event("startup")
+def startup():
+    global index, engine, observer
+    print("Starting Lumon…")
+    index    = load_or_create_index()
+    sync_new_files(index)
+    engine   = build_chat_engine(index)
+    observer = start_watcher(FOLDER, index, _on_file_change)
+    print("Lumon ready.")
+
+
+def _on_file_change(idx):
+    sync_new_files(idx)
+    if _chat_module._retriever:
+        _chat_module._retriever.reload_bm25()
+
+
+@app.on_event("shutdown")
+def shutdown():
+    if observer:
+        observer.stop()
+        observer.join()
+
+
+@app.get("/")
+def root():
+    return FileResponse("ui/index.html")
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "model": os.getenv("LLM_MODEL")}
+
+
+class Question(BaseModel):
+    question: str
+
+
+@app.post("/ask")
+def ask_question(body: Question):
+    if not body.question.strip():
+        return {"answer": "Please ask a question.", "sources": []}
+    try:
+        result = ask(engine, index, body.question)
+        answer  = result[0]
+        sources = result[1] if len(result) > 1 else []
+        return {"answer": answer, "sources": sources}
+    except Exception as e:
+        print(f"\n[ERROR] ask() failed for question: {body.question!r}")
+        traceback.print_exc()
+        return JSONResponse(
+            status_code=500,
+            content={"answer": f"Internal error: {str(e)}", "sources": []}
+        )
+
+
+@app.post("/upload")
+def upload_file(file: UploadFile = File(...)):
+    dest = os.path.join(FOLDER, file.filename)
+    with open(dest, "wb") as f:
+        shutil.copyfileobj(file.file, f)
+    sync_new_files(index)
+    if _chat_module._retriever:
+        _chat_module._retriever.reload_bm25()
+    return {"message": f"{file.filename} uploaded and indexed successfully."}
+
+
+@app.get("/files")
+def list_files():
+    files = []
+    for root, _, fnames in os.walk(FOLDER):
+        for fname in fnames:
+            if not fname.startswith("."):
+                fpath = os.path.join(root, fname)
+                files.append({
+                    "name":    fname,
+                    "size_kb": round(os.path.getsize(fpath) / 1024, 1),
+                })
+    return {"files": files, "total": len(files)}
+
+
+================================================================================
+FILE: app\chat.py
+================================================================================
+
+"""
+chat.py — orchestrator. Wires intent → memory → retrieval → context → LLM.
+
+This file should stay thin. Business logic lives in:
+  intent.py    classify question
+  memory.py    query expansion + chat history
+  retriever.py hybrid BM25 + vector + reranker
+  context.py   prompt context + source citations
+"""
+import os
+
+from llama_index.core import Settings
+from llama_index.core.llms import ChatMessage, MessageRole
+
+from app.context  import build_context, build_sources
+from app.intent   import Intent, classify, extract_summary_topic
+from app.memory   import ConversationMemory
+from app.retriever import HybridRetriever
+
+FOLDER = "./my_folder"
+
+# ── Prompts ───────────────────────────────────────────────────────────────────
+_PROMPTS = {
+    Intent.QA: (
+        "You are Lumon, a private document assistant. "
+        "Use ONLY the passages below to answer. "
+        "Cite every claim as [filename, p.N]. "
+        "If the answer is not in the passages say: "
+        "'This information is not in your documents.' "
+        "Be concise. Do not repeat the passages verbatim."
+    ),
+    Intent.LOCATE_DOC: (
+        "You are Lumon. The user wants to know which file(s) contain a topic. "
+        "For each matching file list: filename, page number, 1-2 sentences of content. "
+        "One file per line. Skip files with no relevant content. "
+        "If nothing matches say: 'None of your documents mention this topic.'"
+    ),
+    Intent.SUMMARIZE: (
+        "You are Lumon. Summarise ONLY what the passages below say about the topic. "
+        "Structure your answer in 3-5 bullet points. "
+        "Cite each point as [filename, p.N]. "
+        "Do not add outside knowledge."
+    ),
+}
+
+_GATE = (
+    "I couldn't find relevant information in your files about that. "
+    "Try rephrasing, or add the document to my_folder/."
+)
+
+_NO_DOCS = "No files indexed yet."
+
+# ── Module-level singletons (created once at startup) ─────────────────────────
+_memory:    ConversationMemory | None = None
+_retriever: HybridRetriever    | None = None
+
+
+# ── Public setup API ──────────────────────────────────────────────────────────
+def build_chat_engine(index):
+    """
+    Initialise singletons. Returns a dummy engine object for API compatibility.
+    The index is not used here but kept so api.py doesn't need changes.
+    """
+    global _memory, _retriever
+    _memory    = ConversationMemory()
+    _retriever = HybridRetriever()
+    return object()   # placeholder — ask() uses module globals, not this
+
+
+# ── Internal LLM call ─────────────────────────────────────────────────────────
+def _llm(question: str, context: str, system: str) -> str:
+    msgs = [ChatMessage(role=MessageRole.SYSTEM, content=system)]
+    if _memory:
+        msgs.extend(_memory.history())
+
+    msgs.append(ChatMessage(
+        role=MessageRole.USER,
+        content=f"Passages from your documents:\n\n{context}\n\n---\nQuestion: {question}",
+    ))
+
+    raw  = Settings.llm.chat(msgs)
+    text = str(raw.message.content if hasattr(raw, "message") else raw)
+
+    # Strip any special tokens Qwen or other models might leak
+    for tok in (
+        "<|begin_of_text|>", "<|end_of_text|>", "<|eot_id|>",
+        "<|start_header_id|>", "<|end_header_id|>",
+        "<|im_start|>", "<|im_end|>",
+    ):
+        text = text.replace(tok, "")
+
+    text = text.strip()
+    if _memory:
+        _memory.add_turn(question, text)
+    return text
+
+
+# ── Core retrieve-and-answer helper ──────────────────────────────────────────
+def _answer(index, query: str, intent: Intent) -> tuple[str, list]:
+    hits = _retriever.retrieve(index, query)
+    if not hits:
+        return _GATE, []
+    context = build_context(hits)
+    answer  = _llm(query, context, _PROMPTS[intent]) or (
+        "Empty response from the model. Try a shorter question."
+    )
+    return answer, build_sources(hits)
+
+
+# ── Main entry point ──────────────────────────────────────────────────────────
+def ask(engine, index, question: str) -> tuple[str, list]:
+    """Route question → retrieval → LLM → (answer, sources)."""
+    del engine  # unused; kept for api.py compatibility
+
+    intent = classify(question)
+
+    # ── Path A: list files ────────────────────────────────────────────────────
+    if intent == Intent.LIST_FILES:
+        found = [
+            fname for _, _, fnames in os.walk(FOLDER)
+            for fname in fnames if not fname.startswith(".")
+        ]
+        if found:
+            body = f"I have {len(found)} file(s) indexed:\n" + "\n".join(f"• {fn}" for fn in found)
+            return (body, [])
+        return (_NO_DOCS, [])
+
+    # ── Path B: summarize ─────────────────────────────────────────────────────
+    if intent == Intent.SUMMARIZE:
+        topic = extract_summary_topic(question)
+        if not topic:
+            found = [
+                fname for _, _, fnames in os.walk(FOLDER)
+                for fname in fnames if not fname.startswith(".")
+            ]
+            if found:
+                hint = (
+                    f"I have {len(found)} document(s). "
+                    "Ask me to summarise a specific file or topic."
+                )
+                return (hint, [])
+            return (_NO_DOCS, [])
+        _memory.update(topic)
+        return _answer(index, question, Intent.SUMMARIZE)
+
+    # ── Path C: locate doc ────────────────────────────────────────────────────
+    if intent == Intent.LOCATE_DOC:
+        expanded = _memory.expand_query(question)
+        _memory.update(question)
+        return _answer(index, expanded, Intent.LOCATE_DOC)
+
+    # ── Path D: normal Q&A ────────────────────────────────────────────────────
+    expanded = _memory.expand_query(question)
+    _memory.update(question)
+    return _answer(index, expanded, Intent.QA)
+
+
+================================================================================
+FILE: app\context.py
+================================================================================
+
+"""
+context.py — turn retriever hits into prompt context and source citations.
+
+No retrieval, no LLM calls. Pure data transformation.
+"""
+from app.indexer import load_parents
+
+
+def build_context(hits: list[dict]) -> str:
+    """
+    Expand each hit to its parent chunk (larger context window),
+    format as labelled passages for the LLM prompt.
+    """
+    parents = load_parents()
+    blocks  = []
+    for h in hits:
+        p = parents.get(h.get("parent_id")) or {
+            "text":   h["text"],
+            "source": h.get("source") or "unknown",
+            "page":   h.get("page"),
+        }
+        label = f"[{p.get('source', 'unknown')}, p.{p.get('page') or 'n/a'}]"
+        blocks.append(f"{label}\n{p['text']}")
+    return "\n\n".join(blocks)
+
+
+def build_sources(hits: list[dict]) -> list[dict]:
+    """
+    Deduplicated, sorted list of {file, page} dicts for the API response.
+    """
+    parents = load_parents()
+    seen: set[tuple] = set()
+    out:  list[dict] = []
+    for h in hits:
+        p    = parents.get(h.get("parent_id"))
+        src  = (p or h).get("source") or "unknown"
+        page = (p or h).get("page")
+        if (src, page) not in seen:
+            seen.add((src, page))
+            out.append({"file": src, "page": page})
+    return sorted(out, key=lambda s: (s["file"], s["page"] is None, s["page"] or 0))
+
+
+================================================================================
+FILE: app\indexer.py
+================================================================================
+
+import hashlib
+import json
+import os
+import pickle
+import shutil
+import uuid
+
+from dotenv import load_dotenv
+from llama_index.core import (
+    Settings,
+    StorageContext,
+    VectorStoreIndex,
+    load_index_from_storage,
+)
+from llama_index.core.node_parser import SentenceSplitter
+from llama_index.core.schema import NodeRelationship, RelatedNodeInfo, TextNode
+from llama_index.embeddings.huggingface import HuggingFaceEmbedding
+from llama_index.llms.openai_like import OpenAILike
+from rank_bm25 import BM25Okapi
+
+from app.loaders import load_documents_from_paths
+
+
+load_dotenv()
+
+FOLDER      = "./my_folder"
+PERSIST_DIR = "./storage"
+TRACKED_FILE = "./tracked_files.json"
+PARENTS_FILE  = os.path.join(PERSIST_DIR, "parents.json")
+BM25_INDEX_FILE  = os.path.join(PERSIST_DIR, "bm25_index.pkl")
+BM25_CORPUS_FILE = os.path.join(PERSIST_DIR, "bm25_corpus.pkl")
+
+# Bump when ingestion changes; clears persisted index once.
+LOADER_VERSION = 6  # bumped: embedding model changed to bge-small-en-v1.5
+
+_parent_splitter = SentenceSplitter(chunk_size=512, chunk_overlap=40)
+_child_splitter  = SentenceSplitter(chunk_size=256, chunk_overlap=32)
+
+
+# ── Env helpers ───────────────────────────────────────────────────────────────
+def _float_env(name, default):
+    try:
+        return float(os.getenv(name, str(default)).strip())
+    except ValueError:
+        return default
+
+
+def _int_env(name, default):
+    try:
+        return int(os.getenv(name, str(default)).strip())
+    except ValueError:
+        return default
+
+
+# ── LLM ───────────────────────────────────────────────────────────────────────
+_llm_max = _int_env("LLM_MAX_TOKENS", 400)
+Settings.llm = OpenAILike(
+    model=os.getenv("LLM_MODEL"),
+    api_base=os.getenv("LLM_BASE_URL"),
+    api_key=os.getenv("LLM_API_KEY"),
+    is_chat_model=True,
+    timeout=_float_env("LLM_TIMEOUT", 600.0),
+    context_window=_int_env("LLM_CONTEXT_WINDOW", 8192),
+    max_tokens=None if _llm_max <= 0 else _llm_max,
+    temperature=_float_env("LLM_TEMPERATURE", 0.1),
+)
+
+
+# ── Embedding ─────────────────────────────────────────────────────────────────
+def _embedding_device():
+    explicit = os.getenv("EMBED_DEVICE", "").strip().lower()
+    if explicit in ("cpu", "cuda", "mps"):
+        return explicit
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return "cuda"
+        if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            return "mps"
+    except ImportError:
+        pass
+    return "cpu"
+
+
+_embed_dev = _embedding_device()
+_default_batch = 64 if _embed_dev == "cuda" else (32 if _embed_dev == "mps" else 12)
+Settings.embed_model = HuggingFaceEmbedding(
+    model_name="BAAI/bge-small-en-v1.5",   # upgraded from all-MiniLM-L6-v2
+    device=_embed_dev,
+    embed_batch_size=max(1, _int_env("EMBED_BATCH_SIZE", _default_batch)),
+)
+
+
+# ── File tracking ─────────────────────────────────────────────────────────────
+def get_file_hash(path):
+    with open(path, "rb") as f:
+        return hashlib.md5(f.read()).hexdigest()
+
+
+def load_tracked():
+    if os.path.exists(TRACKED_FILE):
+        with open(TRACKED_FILE) as f:
+            return json.load(f)
+    return {}
+
+
+def save_tracked(tracked):
+    out = {k: v for k, v in tracked.items() if k != "_loader_v"}
+    out["_loader_v"] = LOADER_VERSION
+    with open(TRACKED_FILE, "w") as f:
+        json.dump(out, f, indent=2)
+
+
+def all_files():
+    result = []
+    for root, _, files in os.walk(FOLDER):
+        for fname in files:
+            if not fname.startswith("."):
+                result.append(os.path.join(root, fname))
+    return result
+
+
+# ── Parent store ──────────────────────────────────────────────────────────────
+def load_parents():
+    if os.path.exists(PARENTS_FILE):
+        with open(PARENTS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def save_parents(parents):
+    os.makedirs(PERSIST_DIR, exist_ok=True)
+    with open(PARENTS_FILE, "w", encoding="utf-8") as f:
+        json.dump(parents, f, ensure_ascii=False)
+
+
+# ── Parent-child chunking ─────────────────────────────────────────────────────
+def documents_to_nodes(documents):
+    """Children go into the vector index; parents go into parents.json."""
+    parents:  dict[str, dict] = {}
+    children: list[TextNode]  = []
+
+    for doc in documents:
+        source     = doc.metadata.get("source") or doc.metadata.get("file_name", "unknown")
+        page       = doc.metadata.get("page")
+        ref_doc_id = doc.id_ or doc.metadata.get("file_path")
+        text       = (doc.text or "").strip()
+        if not text:
+            continue
+
+        for ptext in _parent_splitter.split_text(text):
+            ptext = ptext.strip()
+            if not ptext:
+                continue
+            parent_id = str(uuid.uuid4())
+            parents[parent_id] = {"text": ptext, "source": source, "page": page}
+
+            for ctext in _child_splitter.split_text(ptext):
+                ctext = ctext.strip()
+                if not ctext:
+                    continue
+                node = TextNode(
+                    text=ctext,
+                    metadata={"parent_id": parent_id, "source": source, "page": page},
+                )
+                if ref_doc_id:
+                    node.relationships[NodeRelationship.SOURCE] = RelatedNodeInfo(
+                        node_id=ref_doc_id
+                    )
+                children.append(node)
+
+    return children, parents
+
+
+def _iter_child_nodes(index):
+    for node in index.docstore.docs.values():
+        if isinstance(node, TextNode) and node.metadata.get("parent_id"):
+            yield node
+
+
+# ── BM25 ──────────────────────────────────────────────────────────────────────
+def rebuild_bm25(index):
+    """
+    Rebuilds BM25 using the same tokenizer as retriever.py so index-time
+    and query-time tokens always match.
+    """
+    # Import here to avoid circular import (retriever imports indexer constants)
+    from app.retriever import tokenize
+
+    corpus = []
+    for node in _iter_child_nodes(index):
+        text = (node.get_content(metadata_mode="none") or "").strip()
+        if text:
+            corpus.append(text)
+
+    os.makedirs(PERSIST_DIR, exist_ok=True)
+    bm25 = BM25Okapi([tokenize(doc) for doc in corpus]) if corpus else None
+    with open(BM25_INDEX_FILE, "wb") as f:
+        pickle.dump(bm25, f)
+    with open(BM25_CORPUS_FILE, "wb") as f:
+        pickle.dump(corpus, f)
+
+
+# ── Index helpers ─────────────────────────────────────────────────────────────
+def _remove_parents_for_sources(parents, sources):
+    for pid in [p for p, d in parents.items() if d.get("source") in sources]:
+        del parents[pid]
+    return parents
+
+
+def _sources_from_paths(paths):
+    return {os.path.basename(p) for p in paths}
+
+
+def _build_index_from_files(files):
+    os.makedirs(FOLDER, exist_ok=True)
+    if not files:
+        index   = VectorStoreIndex([])
+        parents = {}
+    else:
+        documents       = load_documents_from_paths(files)
+        children, parents = documents_to_nodes(documents)
+        index = VectorStoreIndex(nodes=children) if children else VectorStoreIndex([])
+    save_parents(parents)
+    rebuild_bm25(index)
+    return index
+
+
+def _persist_index(index):
+    os.makedirs(PERSIST_DIR, exist_ok=True)
+    index.storage_context.persist(persist_dir=PERSIST_DIR)
+
+
+def _ensure_auxiliary(index):
+    if not os.path.exists(PARENTS_FILE) or not os.path.exists(BM25_INDEX_FILE):
+        rebuild_bm25(index)
+
+
+# ── Public API ────────────────────────────────────────────────────────────────
+def load_or_create_index():
+    tracked = load_tracked()
+    if tracked.get("_loader_v") != LOADER_VERSION:
+        if os.path.isdir(PERSIST_DIR):
+            print("Indexer version changed — clearing old storage…")
+            shutil.rmtree(PERSIST_DIR)
+        save_tracked({})
+        tracked = {}
+
+    if os.path.exists(PERSIST_DIR) and os.listdir(PERSIST_DIR):
+        print("Loading existing index…")
+        storage_context = StorageContext.from_defaults(persist_dir=PERSIST_DIR)
+        index = load_index_from_storage(storage_context)
+        _ensure_auxiliary(index)
+        return index
+
+    print("Building index from scratch…")
+    files = all_files()
+    index = _build_index_from_files(files)
+    _persist_index(index)
+    save_tracked({f: get_file_hash(f) for f in files})
+    return index
+
+
+def sync_new_files(index):
+    tracked   = load_tracked()
+    new_files = [
+        f for f in all_files()
+        if f not in tracked or tracked[f] != get_file_hash(f)
+    ]
+
+    if new_files:
+        print(f"Indexing {len(new_files)} new/changed file(s)…")
+        parents         = load_parents()
+        changed_sources = _sources_from_paths(new_files)
+
+        for fpath in new_files:
+            try:
+                index.delete_ref_doc(fpath, delete_from_docstore=True)
+            except Exception:
+                pass
+            tracked[fpath] = get_file_hash(fpath)
+
+        parents = _remove_parents_for_sources(parents, changed_sources)
+        docs    = load_documents_from_paths(new_files)
+        children, new_parents = documents_to_nodes(docs)
+        parents.update(new_parents)
+
+        for node in children:
+            index.insert(node)
+
+        save_parents(parents)
+        _persist_index(index)
+        rebuild_bm25(index)
+        save_tracked(tracked)
+        print("Done indexing.")
+    else:
+        print("All files up to date.")
+
+    return index
+
+
+================================================================================
+FILE: app\intent.py
+================================================================================
+
+"""
+intent.py — classify a question into one of four routing paths.
+No LLM call, no I/O. Pure string matching.
+"""
+from enum import Enum
+
+
+class Intent(Enum):
+    LIST_FILES = "list"
+    LOCATE_DOC = "locate"
+    SUMMARIZE  = "summarize"
+    QA         = "qa"
+
+
+_LIST_TRIGGERS = (
+    "what files", "which files", "list files", "what documents",
+    "files do you have", "what have you indexed",
+    "what's indexed", "whats indexed",
+)
+
+_LOCATE_TRIGGERS = (
+    "which file", "what file", "which document", "what document",
+    "any file about", "file about", "document about", "is there a file",
+    "where is", "where does", "mentions", "talks about", "covers",
+    "contains information about", "find the file", "do i have a file",
+    "got a file",
+)
+
+_SUMMARY_TRIGGERS = (
+    "summarize my documents", "summarize all", "summarize everything",
+    "what topics are covered", "what do my documents cover",
+    "give me a summary", "give a summary",
+    "summarize the", "summarise the",
+    "summary of", "summary about",
+    "what does it say about", "what do they say about",
+    "what does the document say", "what does the file say",
+)
+
+
+def classify(question: str) -> Intent:
+    q = question.lower().strip()
+    if any(t in q for t in _LIST_TRIGGERS):
+        return Intent.LIST_FILES
+    if any(t in q for t in _SUMMARY_TRIGGERS):
+        return Intent.SUMMARIZE
+    if any(t in q for t in _LOCATE_TRIGGERS):
+        return Intent.LOCATE_DOC
+    return Intent.QA
+
+
+def extract_summary_topic(question: str) -> str | None:
+    q = question.lower().strip()
+    _GENERIC = {"my documents", "everything", "all", "them", ""}
+
+    for prefix in (
+        "give me a summary of", "give a summary of",
+        "summarize the", "summarise the",
+        "summary of", "summary about",
+        "summarize my document", "summarise my document",
+        "summarize", "summarise",
+    ):
+        if q.startswith(prefix):
+            topic = question[len(prefix):].strip(" .")
+            if topic.lower().endswith(".pdf"):
+                topic = topic[:-4].strip()
+            return None if topic.lower() in _GENERIC else topic
+
+    return None
+
+
+================================================================================
+FILE: app\loaders.py
+================================================================================
+
+"""
+Load local files into LlamaIndex Documents.
+
+SimpleDirectoryReader treats many PDFs as plain text, so you get raw %PDF bytes
+instead of page text. We use pypdf for .pdf paths and SimpleDirectoryReader for
+everything else.
+"""
+
+import os
+
+from llama_index.core import Document, SimpleDirectoryReader
+
+
+def load_documents_from_paths(paths):
+    if not paths:
+        return []
+    pdfs = [p for p in paths if p.lower().endswith(".pdf")]
+    others = [p for p in paths if not p.lower().endswith(".pdf")]
+    docs = []
+    if others:
+        docs.extend(SimpleDirectoryReader(input_files=others).load_data())
+    for path in pdfs:
+        docs.extend(_load_one_pdf(path))
+    for doc in docs:
+        _ensure_source_page_metadata(doc, paths)
+    return docs
+
+
+def _ensure_source_page_metadata(doc, paths):
+    if "source" not in doc.metadata:
+        fname = doc.metadata.get("file_name")
+        if not fname and doc.metadata.get("file_path"):
+            fname = os.path.basename(doc.metadata["file_path"])
+        doc.metadata["source"] = fname or "unknown"
+    if "page" not in doc.metadata:
+        doc.metadata["page"] = None
+    fpath = doc.metadata.get("file_path")
+    if fpath and not doc.id_:
+        doc.id_ = fpath
+
+
+def _load_one_pdf(path):
+    try:
+        from pypdf import PdfReader
+    except ImportError as e:
+        raise ImportError(
+            "Install pypdf to index PDFs: pip install pypdf"
+        ) from e
+
+    basename = os.path.basename(path)
+    reader = PdfReader(path)
+    docs = []
+    for page_num, page in enumerate(reader.pages, start=1):
+        text = (page.extract_text() or "").strip()
+        if not text:
+            text = f"[No extractable text on page {page_num}: {basename}]"
+        docs.append(
+            Document(
+                text=text,
+                id_=path,
+                metadata={
+                    "file_path": path,
+                    "file_name": basename,
+                    "file_type": "application/pdf",
+                    "source": basename,
+                    "page": page_num,
+                },
+            )
+        )
+    if not docs:
+        docs.append(
+            Document(
+                text=f"[No extractable text in PDF: {basename}]",
+                id_=path,
+                metadata={
+                    "file_path": path,
+                    "file_name": basename,
+                    "file_type": "application/pdf",
+                    "source": basename,
+                    "page": 1,
+                },
+            )
+        )
+    return docs
+
+
+
+================================================================================
+FILE: app\memory.py
+================================================================================
+
+"""
+memory.py — conversational state.
+
+Responsibilities:
+  - Track the last meaningful topic for query expansion
+  - Wrap LlamaIndex ChatMemoryBuffer
+  - Expand short/vague follow-up queries with the saved topic
+"""
+import os
+from llama_index.core.llms import ChatMessage, MessageRole
+from llama_index.core.memory import ChatMemoryBuffer
+
+
+# ── Filler words stripped when deciding if a query is "vague" ────────────────
+_FILLER = {
+    "what", "which", "where", "when", "how", "why", "who",
+    "is", "are", "was", "were", "be", "been", "being",
+    "do", "does", "did", "can", "could", "will", "would", "should", "may", "might",
+    "the", "a", "an", "this", "that", "these", "those",
+    "it", "its", "they", "them", "their", "i", "my", "me", "we", "our",
+    "you", "your", "he", "she", "his", "her",
+    "tell", "give", "show", "find", "get", "list", "explain",
+    "describe", "provide", "look", "want", "need",
+    "about", "and", "or", "of", "to", "in", "for", "on", "at",
+    "from", "with", "by", "as", "into", "onto",
+    "any", "some", "more", "also", "please", "just", "me",
+    "information", "info",
+}
+
+_VAGUE_THRESHOLD = 2   # fewer content words than this → vague
+_TOPIC_MAX_WORDS = 5   # cap saved topic length
+
+
+def _content_words(text: str) -> list[str]:
+    return [w for w in text.lower().split() if w not in _FILLER and len(w) > 2]
+
+
+def _is_vague(question: str) -> bool:
+    return len(_content_words(question)) < _VAGUE_THRESHOLD
+
+
+class ConversationMemory:
+    """Holds chat history buffer + last topic for query expansion."""
+
+    def __init__(self):
+        limit = max(200, int(os.getenv("MEMORY_TOKEN_LIMIT", 280)))
+        self._buffer = ChatMemoryBuffer.from_defaults(token_limit=limit)
+        self._last_topic: str = ""
+
+    # ── Public API ────────────────────────────────────────────────────────────
+
+    def expand_query(self, question: str) -> str:
+        """Append saved topic to short/vague follow-ups."""
+        if self._last_topic and _is_vague(question):
+            return f"{question} {self._last_topic}"
+        return question
+
+    def update(self, question: str) -> None:
+        """Save topic from the *original* question (before expansion)."""
+        words = _content_words(question)
+        if len(words) >= _VAGUE_THRESHOLD:
+            self._last_topic = " ".join(words[:_TOPIC_MAX_WORDS])
+
+    def add_turn(self, question: str, answer: str) -> None:
+        self._buffer.put(ChatMessage(role=MessageRole.USER,    content=question))
+        self._buffer.put(ChatMessage(role=MessageRole.ASSISTANT, content=answer))
+
+    def history(self) -> list[ChatMessage]:
+        if hasattr(self._buffer, "get_all"):
+            return [m for m in self._buffer.get_all() if m.role != MessageRole.SYSTEM]
+        return []
+
+    def reset(self) -> None:
+        limit = max(200, int(os.getenv("MEMORY_TOKEN_LIMIT", 280)))
+        self._buffer = ChatMemoryBuffer.from_defaults(token_limit=limit)
+        self._last_topic = ""
+
+
+================================================================================
+FILE: app\retriever.py
+================================================================================
+
+"""
+retriever.py — hybrid retrieval pipeline (vector + BM25 → RRF → reranker).
+
+Key design decisions:
+  - BM25 index and corpus are loaded ONCE at startup (not per query)
+  - CrossEncoder reranker is loaded ONCE at startup (no cold-start penalty)
+  - Pure retrieval: no LLM calls, no I/O side-effects
+  - Returns a list of Hit dicts for context.py to consume
+"""
+import hashlib
+import math
+import os
+import pickle
+from dataclasses import dataclass, field
+from typing import Any
+
+from llama_index.core.schema import TextNode
+
+from app.indexer import BM25_CORPUS_FILE, BM25_INDEX_FILE, load_parents
+
+
+# ── Tuning constants ──────────────────────────────────────────────────────────
+_VECTOR_TOP_K = 10
+_BM25_TOP_K   = 10
+_RRF_K        = 60
+_RRF_MAX      = 15
+_RERANK_TOP_K = 2
+_THRESHOLD    = 0.001
+
+
+# ── BM25 tokenizer ────────────────────────────────────────────────────────────
+# Uses NLTK stemming + stopwords if available; falls back to simple split.
+def _make_tokenizer():
+    try:
+        from nltk.stem import PorterStemmer
+        from nltk.corpus import stopwords
+        import nltk
+        nltk.download("stopwords", quiet=True)
+        _stemmer = PorterStemmer()
+        _stops   = set(stopwords.words("english"))
+
+        def _tokenize(text: str) -> list[str]:
+            return [
+                _stemmer.stem(w)
+                for w in text.lower().split()
+                if w not in _stops and len(w) > 2
+            ]
+    except ImportError:
+        def _tokenize(text: str) -> list[str]:  # type: ignore[misc]
+            return text.lower().split()
+
+    return _tokenize
+
+
+tokenize = _make_tokenizer()
+
+
+# ── Internal helpers ──────────────────────────────────────────────────────────
+def _key(text: str) -> str:
+    return hashlib.md5((text or "").strip().encode()).hexdigest()
+
+
+def _sigmoid(s: float) -> float:
+    s = float(s)
+    return s if 0 <= s <= 1 else 1 / (1 + math.exp(-s))
+
+
+# ── Retriever class ───────────────────────────────────────────────────────────
+class HybridRetriever:
+    """
+    Loads BM25 + reranker once; exposes a single `retrieve(index, query)` call.
+    """
+
+    def __init__(self):
+        self._bm25   = None
+        self._corpus: list[str] = []
+        self._reranker = None
+        self._load_bm25()
+        self._load_reranker()
+
+    # ── Startup loaders ───────────────────────────────────────────────────────
+
+    def _load_bm25(self) -> None:
+        if os.path.exists(BM25_INDEX_FILE) and os.path.exists(BM25_CORPUS_FILE):
+            with open(BM25_INDEX_FILE, "rb") as f:
+                self._bm25 = pickle.load(f)
+            with open(BM25_CORPUS_FILE, "rb") as f:
+                self._corpus = pickle.load(f)
+
+    def reload_bm25(self) -> None:
+        """Call after re-indexing so BM25 stays in sync without restart."""
+        self._load_bm25()
+
+    def _load_reranker(self) -> None:
+        from sentence_transformers import CrossEncoder
+        self._reranker = CrossEncoder("BAAI/bge-reranker-base")
+
+    # ── Main entry point ──────────────────────────────────────────────────────
+    def retrieve(self, index, query: str) -> list[dict]:
+        merged = self._rrf_merge(
+            self._vector_hits(index, query),
+            self._bm25_hits(query),
+        )
+        if not merged:
+            return []
+
+        merged = self._attach_metadata(index, merged)
+
+        # If query mentions a specific filename, filter to that file only
+        q_lower = query.lower()
+        
+        # Collect all known source filenames from hits
+        known_sources = {
+            (h.get("source") or "").lower().replace(".pdf", "").replace(" ", "")
+            for h in merged if h.get("source")
+        }
+        
+        # Check if any known source name appears in the query
+        matched_source = None
+        for src in known_sources:
+            if src in q_lower.replace(" ", "").replace(".pdf", ""):
+                matched_source = src
+                break
+        
+        if matched_source:
+            merged = [
+                h for h in merged
+                if (h.get("source") or "").lower().replace(".pdf", "").replace(" ", "") == matched_source
+            ]
+
+        return self._rerank(query, merged)
+
+    # ── Vector retrieval ──────────────────────────────────────────────────────
+
+    def _vector_hits(self, index, query: str) -> list[dict]:
+        nodes = index.as_retriever(similarity_top_k=_VECTOR_TOP_K).retrieve(query)
+        hits = []
+        for i, n in enumerate(nodes):
+            text = (n.get_content() or "").strip()
+            if text:
+                hits.append({
+                    "key":       _key(text),
+                    "text":      text,
+                    "rank":      i + 1,
+                    "node":      n,
+                    "parent_id": n.metadata.get("parent_id"),
+                    "source":    n.metadata.get("source"),
+                    "page":      n.metadata.get("page"),
+                })
+        return hits
+
+    # ── BM25 retrieval ────────────────────────────────────────────────────────
+
+    def _bm25_hits(self, query: str) -> list[dict]:
+        if not self._bm25 or not self._corpus:
+            return []
+        scores = self._bm25.get_scores(tokenize(query))
+        ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+        hits = []
+        for rank, idx in enumerate(ranked[:_BM25_TOP_K], 1):
+            if scores[idx] <= 0:
+                break
+            text = self._corpus[idx].strip()
+            if text:
+                hits.append({
+                    "key":       _key(text),
+                    "text":      text,
+                    "rank":      rank,
+                    "node":      None,
+                    "parent_id": None,
+                    "source":    None,
+                    "page":      None,
+                })
+        return hits
+
+    # ── RRF merge ─────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _rrf_merge(vec: list[dict], bm25: list[dict]) -> list[dict]:
+        scores: dict[str, float] = {}
+        payloads: dict[str, dict] = {}
+        for hit in vec + bm25:
+            k = hit["key"]
+            scores[k]   = scores.get(k, 0) + 1 / (hit["rank"] + _RRF_K)
+            payloads.setdefault(k, hit)
+        return [
+            payloads[k]
+            for k in sorted(scores, key=scores.get, reverse=True)  # type: ignore[arg-type]
+        ][:_RRF_MAX]
+
+    # ── Metadata attachment for BM25-only hits ────────────────────────────────
+
+    @staticmethod
+    def _attach_metadata(index, hits: list[dict]) -> list[dict]:
+        txt2node = {
+            (n.get_content(metadata_mode="none") or "").strip(): n
+            for n in index.docstore.docs.values()
+            if isinstance(n, TextNode)
+        }
+        for h in hits:
+            if not h.get("parent_id"):
+                node = h.get("node") or txt2node.get(h["text"])
+                if node:
+                    h.update(
+                        node=node,
+                        parent_id=node.metadata.get("parent_id"),
+                        source=node.metadata.get("source"),
+                        page=node.metadata.get("page"),
+                    )
+        return hits
+
+    # ── Reranking ─────────────────────────────────────────────────────────────
+
+    def _rerank(self, query: str, hits: list[dict]) -> list[dict]:
+        raw = self._reranker.predict([[query, h["text"]] for h in hits])
+        scored = sorted(
+            [{**h, "score": _sigmoid(s)} for h, s in zip(hits, raw)],
+            key=lambda h: h["score"],
+            reverse=True,
+        )[:_RERANK_TOP_K]
+        # ── DEBUG ──
+        for h in scored:
+            print(f"[RERANK] score={h['score']:.3f} src={h.get('source')} text={h['text'][:60]!r}")
+        # ── END DEBUG ──
+        return [h for h in scored if h["score"] >= _THRESHOLD]
+
+
+================================================================================
+FILE: app\watcher.py
+================================================================================
+
+import time
+from watchdog.observers import Observer
+from watchdog.events import FileSystemEventHandler
+
+
+class FolderHandler(FileSystemEventHandler):
+    def __init__(self, index, sync_fn):
+        self.index = index
+        self.sync_fn = sync_fn
+        self._last_event = 0
+
+    def on_created(self, event):
+        if not event.is_directory:
+            self._handle(event.src_path, "New file")
+
+    def on_modified(self, event):
+        if not event.is_directory:
+            self._handle(event.src_path, "File changed")
+
+    def _handle(self, path, label):
+        # Debounce — ignore duplicate events within 2 seconds
+        now = time.time()
+        if now - self._last_event < 2:
+            return
+        self._last_event = now
+        print(f"\n{label} detected: {path}")
+        self.sync_fn(self.index)
+
+
+def start_watcher(folder, index, sync_fn):
+    handler = FolderHandler(index, sync_fn)
+    observer = Observer()
+    observer.schedule(handler, folder, recursive=True)
+    observer.start()
+    print(f"Watching {folder} for changes...")
+    return observer
+
+
+================================================================================
+FILE: app\__init__.py
+================================================================================
+
+
+
+
+================================================================================
+FILE: ui\index.html
+================================================================================
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lumon</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/dist/tabler-icons.min.css">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#0d0d0d;--bg2:#161616;--bg3:#1f1f1f;--bg4:#282828;
+  --b:rgba(255,255,255,0.07);--b2:rgba(255,255,255,0.12);
+  --t:#ebebeb;--t2:#888;--t3:#4a4a4a;
+  --a:#7c6ff7;--a2:#a89cf7;--abg:rgba(124,111,247,0.1);--aborder:rgba(124,111,247,0.25);
+  --green:#3fcf8e;--r:8px;
+}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--t);height:100vh;display:flex;overflow:hidden;font-size:14px}
+
+.sidebar{width:240px;min-width:240px;background:var(--bg2);border-right:1px solid var(--b);display:flex;flex-direction:column}
+.logo{padding:16px;border-bottom:1px solid var(--b);display:flex;align-items:center;gap:9px}
+.logo-icon{width:28px;height:28px;background:var(--abg);border:1px solid var(--aborder);border-radius:7px;display:grid;place-items:center;flex-shrink:0}
+.logo-name{font-size:13px;font-weight:600;letter-spacing:-.2px}
+.logo-tag{font-size:10px;color:var(--t3);margin-top:1px}
+
+.mbub li { line-height: 1.6; }
+.mbub ol, .mbub ul { margin: 8px 0; }
+.mbub strong { color: var(--t); font-weight: 500; }
+
+.s-sec{padding:12px;border-bottom:1px solid var(--b)}
+.s-lbl{font-size:10px;font-weight:500;letter-spacing:.7px;text-transform:uppercase;color:var(--t3);margin-bottom:9px}
+
+.drop{border:1px dashed var(--b2);border-radius:var(--r);padding:20px 12px;text-align:center;cursor:pointer;transition:all .18s;display:flex;flex-direction:column;align-items:center;gap:6px}
+.drop:hover,.drop.drag{border-color:var(--a);background:var(--abg)}
+.drop input{display:none}
+.drop i{font-size:20px;color:var(--t3)}
+.drop p{font-size:12px;color:var(--t2)}
+.drop span{font-size:10px;color:var(--t3)}
+
+.files{flex:1;overflow-y:auto;padding:8px}
+.files::-webkit-scrollbar{width:2px}
+.files::-webkit-scrollbar-thumb{background:var(--b2);border-radius:1px}
+.fitem{display:flex;align-items:center;gap:7px;padding:6px 7px;border-radius:5px;transition:background .12s}
+.fitem:hover{background:var(--bg3)}
+.fdot{width:4px;height:4px;border-radius:50%;background:var(--a);flex-shrink:0}
+.fname{font-size:11px;color:var(--t2);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fsize{font-size:10px;color:var(--t3)}
+.no-files{font-size:11px;color:var(--t3);text-align:center;padding:16px 8px;line-height:1.7}
+
+.sbar{padding:10px 12px;border-top:1px solid var(--b);display:flex;align-items:center;gap:7px;margin-top:auto}
+.sdot{width:6px;height:6px;border-radius:50%;background:var(--t3);flex-shrink:0;transition:background .3s}
+.sdot.on{background:var(--green);box-shadow:0 0 5px rgba(63,207,142,.35)}
+.sdot.loading{background:#f59e0b;animation:pulse 1s infinite}
+.stxt{font-size:10px;color:var(--t3)}
+
+.main{flex:1;display:flex;flex-direction:column;overflow:hidden}
+.hdr{padding:12px 20px;border-bottom:1px solid var(--b);display:flex;align-items:center;justify-content:space-between}
+.hdr-title{font-size:13px;font-weight:500}
+.hdr-sub{font-size:10px;color:var(--t3);margin-top:2px}
+.clear{font-size:11px;color:var(--t3);background:none;border:1px solid var(--b);padding:4px 10px;border-radius:5px;cursor:pointer;transition:all .12s}
+.clear:hover{border-color:var(--b2);color:var(--t2)}
+
+.msgs{flex:1;overflow-y:auto;padding:16px 20px;display:flex;flex-direction:column;gap:14px}
+.msgs::-webkit-scrollbar{width:2px}
+.msgs::-webkit-scrollbar-thumb{background:var(--b2);border-radius:1px}
+
+.welcome{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;text-align:center;padding:32px}
+.welcome-icon{width:40px;height:40px;background:var(--abg);border:1px solid var(--aborder);border-radius:10px;display:grid;place-items:center;margin-bottom:2px}
+.welcome h2{font-size:16px;font-weight:500}
+.welcome p{font-size:12px;color:var(--t2);line-height:1.6;max-width:260px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;margin-top:4px}
+.chip{font-size:11px;color:var(--t2);border:1px solid var(--b2);padding:5px 11px;border-radius:20px;cursor:pointer;background:none;transition:all .12s}
+.chip:hover{border-color:var(--a);color:var(--a2);background:var(--abg)}
+
+.msg{display:flex;flex-direction:column;gap:4px;max-width:640px;animation:up .18s ease}
+.msg.user{align-self:flex-end;align-items:flex-end}
+.msg.assistant{align-self:flex-start;align-items:flex-start}
+.mlbl{font-size:10px;color:var(--t3);letter-spacing:.4px;text-transform:uppercase;padding:0 2px}
+.mbub{padding:10px 14px;border-radius:var(--r);font-size:13px;line-height:1.65}
+.msg.user .mbub{background:var(--abg);border:1px solid var(--aborder);border-bottom-right-radius:2px}
+.msg.assistant .mbub{background:var(--bg2);border:1px solid var(--b);border-bottom-left-radius:2px}
+
+.srcs{display:flex;flex-wrap:wrap;gap:4px;padding:0 2px}
+.src{font-size:10px;color:var(--a2);background:var(--abg);border:1px solid var(--aborder);padding:3px 7px;border-radius:4px;display:flex;align-items:center;gap:4px}
+
+.typing-wrap{display:flex;flex-direction:column;gap:4px;align-self:flex-start}
+.typing{display:flex;align-items:center;gap:3px;padding:12px 14px;background:var(--bg2);border:1px solid var(--b);border-radius:var(--r);border-bottom-left-radius:2px;width:fit-content}
+.typing span{width:4px;height:4px;border-radius:50%;background:var(--t3);animation:bounce 1.2s infinite}
+.typing span:nth-child(2){animation-delay:.2s}
+.typing span:nth-child(3){animation-delay:.4s}
+
+.inp-area{padding:12px 20px 16px;border-top:1px solid var(--b)}
+.inp-wrap{display:flex;align-items:flex-end;gap:8px;background:var(--bg2);border:1px solid var(--b2);border-radius:var(--r);padding:9px 10px;transition:border-color .18s}
+.inp-wrap:focus-within{border-color:var(--aborder)}
+#question{flex:1;background:none;border:none;outline:none;font-size:13px;color:var(--t);resize:none;min-height:20px;max-height:110px;line-height:1.5;font-family:inherit}
+#question::placeholder{color:var(--t3)}
+#send{width:28px;height:28px;border-radius:6px;background:var(--a);border:none;cursor:pointer;display:grid;place-items:center;flex-shrink:0;transition:all .12s}
+#send:hover{background:var(--a2);transform:scale(1.04)}
+#send:disabled{background:var(--bg3);cursor:not-allowed;transform:none}
+
+.toast{position:fixed;bottom:16px;right:16px;background:var(--bg3);border:1px solid var(--b2);border-radius:var(--r);padding:8px 13px;font-size:12px;color:var(--t2);transform:translateY(40px);opacity:0;transition:all .2s;z-index:99}
+.toast.show{transform:translateY(0);opacity:1}
+.toast.ok{border-color:rgba(63,207,142,.3);color:var(--green)}
+.toast.err{border-color:rgba(239,68,68,.3);color:#f87171}
+
+@keyframes up{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+@keyframes bounce{0%,60%,100%{transform:translateY(0)}30%{transform:translateY(-4px)}}
+</style>
+</head>
+<body>
+
+<aside class="sidebar">
+  <div class="logo">
+    <div class="logo-icon">
+      <i class="ti ti-file-text" style="font-size:14px;color:var(--a)" aria-hidden="true"></i>
+    </div>
+    <div>
+      <div class="logo-name">Lumon</div>
+      <div class="logo-tag">private · local · yours</div>
+    </div>
+  </div>
+
+  <div class="s-sec">
+    <div class="s-lbl">Upload</div>
+    <label class="drop" id="drop">
+      <input type="file" id="fi" multiple accept=".pdf,.docx,.txt,.md,.csv,.pptx,.html">
+      <i class="ti ti-upload" aria-hidden="true"></i>
+      <p>Drop files or click to upload</p>
+      <span>PDF · DOCX · TXT · MD · CSV</span>
+    </label>
+  </div>
+
+  <div class="s-sec" style="flex:1;overflow:hidden;display:flex;flex-direction:column;border-bottom:none;padding-bottom:0">
+    <div class="s-lbl">Files</div>
+    <div class="files" id="files-list">
+      <div class="no-files">No files yet.<br>Upload to get started.</div>
+    </div>
+  </div>
+
+  <div class="sbar">
+    <div class="sdot" id="sdot"></div>
+    <span class="stxt" id="stxt">Connecting…</span>
+  </div>
+</aside>
+
+<main class="main">
+  <div class="hdr">
+    <div>
+      <div class="hdr-title">Ask your documents</div>
+      <div class="hdr-sub" id="doc-count">Loading…</div>
+    </div>
+    <button class="clear" onclick="clearChat()">Clear</button>
+  </div>
+
+  <div class="msgs" id="msgs">
+    <div class="welcome" id="welcome">
+      <div class="welcome-icon">
+        <i class="ti ti-search" style="font-size:18px;color:var(--a)" aria-hidden="true"></i>
+      </div>
+      <h2>What do you want to know?</h2>
+      <p>Ask anything about your documents. I'll find the answer and show the source.</p>
+      <div class="chips">
+        <button class="chip" onclick="chip(this)">What topics are covered?</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="inp-area">
+    <div class="inp-wrap">
+      <textarea id="question" placeholder="Ask anything about your files…" rows="1"></textarea>
+      <button id="send" onclick="send()" disabled>
+        <i class="ti ti-arrow-up" style="font-size:14px;color:#fff" aria-hidden="true"></i>
+      </button>
+    </div>
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const API='http://localhost:8000';
+let busy=false;
+
+const $=id=>document.getElementById(id);
+const msgs=$('msgs'),welcome=$('welcome'),qEl=$('question');
+const sendBtn=$('send'),dot=$('sdot'),stxt=$('stxt');
+
+async function health(){
+  try{
+    const r=await fetch(`${API}/health`);
+    if(r.ok){dot.className='sdot on';stxt.textContent='Connected';sendBtn.disabled=false;loadFiles();return}
+  }catch{}
+  dot.className='sdot';stxt.textContent='Offline';sendBtn.disabled=true;setTimeout(health,3000);
+}
+
+async function loadFiles(){
+  try{
+    const {files=[]}=await(await fetch(`${API}/files`)).json();
+    $('doc-count').textContent=files.length?`${files.length} document${files.length>1?'s':''} indexed`:'No documents indexed';
+    $('files-list').innerHTML=files.length
+      ?files.map(f=>`<div class="fitem"><div class="fdot"></div><span class="fname" title="${f.name}">${f.name}</span><span class="fsize">${f.size_kb}kb</span></div>`).join('')
+      :'<div class="no-files">No files yet.<br>Upload to get started.</div>';
+  }catch{}
+}
+
+async function send(){
+  const q=qEl.value.trim();
+  if(!q||busy)return;
+  hideWelcome();addMsg('user',q);
+  qEl.value='';resize();
+  const t=addTyping();
+  busy=true;sendBtn.disabled=true;
+  dot.className='sdot loading';stxt.textContent='Thinking…';
+  try{
+    const {answer,sources}=await(await fetch(`${API}/ask`,{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({question:q})
+    })).json();
+    t.remove();addMsg('assistant',answer,sources);
+  }catch{
+    t.remove();addMsg('assistant','Could not reach the server.');
+  }finally{
+    busy=false;sendBtn.disabled=false;
+    dot.className='sdot on';stxt.textContent='Connected';
+  }
+}
+function md(t){
+  t = t
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/\*\*(.*?)\*\*/g,'<strong>$1</strong>')
+    .replace(/\*(.*?)\*/g,'<em>$1</em>');
+
+  // numbered lists
+  t = t.replace(/((?:^\d+\. .+\n?)+)/gm, block =>
+    '<ol style="padding-left:18px;margin:6px 0;display:flex;flex-direction:column;gap:4px">'
+    + block.replace(/^\d+\. (.+)/gm,'<li>$1</li>')
+    + '</ol>'
+  );
+
+  // bullet lists
+  t = t.replace(/((?:^- .+\n?)+)/gm, block =>
+    '<ul style="padding-left:16px;margin:6px 0;display:flex;flex-direction:column;gap:4px">'
+    + block.replace(/^- (.+)/gm,'<li>$1</li>')
+    + '</ul>'
+  );
+
+  return t
+    .replace(/\n\n/g,'<br><br>')
+    .replace(/\n/g,'<br>');
+}
+
+function addMsg(role,text,sources){
+  const el=document.createElement('div');
+  el.className=`msg ${role}`;
+  el.innerHTML=`
+    <div class="mlbl">${role==='user'?'You':'Lumon'}</div>
+    <div class="mbub">${md(text)}</div>
+    ${sources?.length?`<div class="srcs">${sources.map(s=>`<div class="src"><i class="ti ti-file" style="font-size:11px" aria-hidden="true"></i>${s.file}${s.page?` · p.${s.page}`:''}</div>`).join('')}</div>`:''}`;
+  msgs.appendChild(el);msgs.scrollTop=msgs.scrollHeight;
+}
+
+function addTyping(){
+  const el=document.createElement('div');
+  el.className='typing-wrap';
+  el.innerHTML='<div class="mlbl">Lumon</div><div class="typing"><span></span><span></span><span></span></div>';
+  msgs.appendChild(el);msgs.scrollTop=msgs.scrollHeight;
+  return el;
+}
+
+function hideWelcome(){welcome.parentNode&&welcome.remove()}
+function clearChat(){msgs.innerHTML='';msgs.appendChild(welcome)}
+function chip(el){const t=el.textContent;qEl.value=t;send()}
+
+const drop=$('drop'),fi=$('fi');
+drop.addEventListener('dragover',e=>{e.preventDefault();drop.classList.add('drag')});
+drop.addEventListener('dragleave',()=>drop.classList.remove('drag'));
+drop.addEventListener('drop',e=>{e.preventDefault();drop.classList.remove('drag');upload(e.dataTransfer.files)});
+fi.addEventListener('change',e=>upload(e.target.files));
+
+async function upload(files){
+  for(const f of files){
+    toast(`Uploading ${f.name}…`);
+    const fd=new FormData();fd.append('file',f);
+    try{
+      const d=await(await fetch(`${API}/upload`,{method:'POST',body:fd})).json();
+      toast(d.message,'ok');loadFiles();
+    }catch{toast(`Failed: ${f.name}`,'err')}
+  }
+  fi.value='';
+}
+
+function toast(msg,type=''){
+  const t=$('toast');t.textContent=msg;t.className=`toast show ${type}`;
+  setTimeout(()=>t.className='toast',3000);
+}
+
+function resize(){qEl.style.height='auto';qEl.style.height=Math.min(qEl.scrollHeight,110)+'px'}
+qEl.addEventListener('input',resize);
+qEl.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});
+
+health();
+setInterval(loadFiles,30000);
+</script>
+</body>
+</html>
+

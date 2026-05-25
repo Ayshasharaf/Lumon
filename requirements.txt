@@ -1,0 +1,10 @@
+pypdf>=5.0
+sentence-transformers
+rank-bm25
+llama-index-core
+llama-index-llms-openai-like
+llama-index-embeddings-huggingface
+fastapi
+uvicorn
+python-dotenv
+watchdog
