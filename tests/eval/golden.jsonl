@@ -1,0 +1,15 @@
+{"query": "What is Project Phoenix?", "expected_parent_ids": ["phoenix"]}
+{"query": "Phoenix milestone API migration", "expected_parent_ids": ["phoenix"]}
+{"query": "Who owns the technical design review?", "expected_parent_ids": ["phoenix"]}
+{"query": "load testing staging cluster", "expected_parent_ids": ["phoenix", "load_testing"]}
+{"query": "Acme Corporation budget fiscal year", "expected_parent_ids": ["acme_budget"]}
+{"query": "reduce cloud spend board meeting", "expected_parent_ids": ["acme_budget"]}
+{"query": "multi-factor authentication employees", "expected_parent_ids": ["security_mfa"]}
+{"query": "incident response playbooks tabletop", "expected_parent_ids": ["incident_response"]}
+{"query": "James Porter vendor negotiations", "expected_parent_ids": ["james_porter", "vendor_negotiations"]}
+{"query": "Maria Lopez documentation workstream", "expected_parent_ids": ["maria_lopez"]}
+{"query": "strategy planning design implementation", "expected_parent_ids": ["research_strategy"]}
+{"query": "retrieval quality November 2024", "expected_parent_ids": ["retrieval_research"]}
+{"query": "rotate database credentials todo", "expected_parent_ids": ["operations_todo"]}
+{"query": "log aggregation upgrade in progress", "expected_parent_ids": ["log_aggregation"]}
+{"query": "payments ledger modernization", "expected_parent_ids": ["ledger_migration", "phoenix"]}

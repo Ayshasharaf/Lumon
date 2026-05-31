@@ -1,0 +1,41 @@
+# Lumon Evaluation Corpus
+
+## Project Phoenix
+
+Project Phoenix is the flagship initiative to modernize the payments ledger.
+The steering committee meets every Tuesday. Milestone one targets API migration
+by March 2025. Dr. Sarah Chen owns the technical design review.
+
+Action items for Phoenix:
+- Task: Complete load testing on the staging cluster by Friday.
+- Assigned to Marcus for the integration test suite.
+- Priority: high — deadline Q1 2025.
+
+## Acme Budget Review
+
+The Acme Corporation budget for fiscal year 2024 allocated $2.4M to infrastructure.
+Operating expenses rose twelve percent year over year. The CFO noted that cloud
+spend must be reduced before the June board meeting.
+
+## Security and Compliance
+
+All employees must enable multi-factor authentication by January 15, 2024.
+The security team will audit access logs weekly. Incident response playbooks
+were updated after the tabletop exercise in Q4 2023.
+
+## People and Roles
+
+Mr. James Porter leads vendor negotiations. Maria Lopez coordinates the
+documentation workstream. James mentioned that James prefers weekly status emails.
+
+## Research Notes
+
+Strategy planning sessions cover design, implementation, and evaluation phases.
+The research team published findings on retrieval quality in November 2024.
+Follow up with legal before sharing the draft externally.
+
+## Operations Runbook
+
+todo: rotate database credentials this month.
+Will implement monitoring dashboards for the batch pipeline.
+Status: in progress on the log aggregation upgrade.

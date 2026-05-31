@@ -8,3 +8,5 @@ fastapi
 uvicorn
 python-dotenv
 watchdog
+pytest>=8.0
+structlog>=24.0

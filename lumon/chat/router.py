@@ -1,17 +1,24 @@
-"""
-intent.py — classify a question into one of four routing paths.
-No LLM call, no I/O. Pure string matching.
-"""
+"""Intent detection and chat mode selection — no pipeline imports."""
+from __future__ import annotations
+
+from dataclasses import dataclass
 from enum import Enum
 
 
 class Intent(Enum):
     LIST_FILES = "list"
     LOCATE_DOC = "locate"
-    SUMMARIZE  = "summarize"
-    TASKS      = "tasks"
-    ENTITIES   = "entities"
-    QA         = "qa"
+    SUMMARIZE = "summarize"
+    TASKS = "tasks"
+    ENTITIES = "entities"
+    QA = "qa"
+
+
+class ChatMode(Enum):
+    LIST = "list"
+    QA = "qa"
+    SUMMARIZE = "summarize"
+    STRUCTURED = "structured"
 
 
 _LIST_TRIGGERS = (
@@ -51,6 +58,14 @@ _SUMMARY_TRIGGERS = (
 )
 
 
+@dataclass(frozen=True)
+class RoutePlan:
+    mode: ChatMode
+    intent: Intent
+    structured_kind: str | None = None  # tasks | entities when mode is STRUCTURED
+    summary_topic: str | None = None
+
+
 def classify(question: str) -> Intent:
     q = question.lower().strip()
     if any(t in q for t in _LIST_TRIGGERS):
@@ -67,11 +82,6 @@ def classify(question: str) -> Intent:
 
 
 def extract_summary_topic(question: str) -> str | None:
-    """
-    Pull the actual topic out of a summary request.
-    e.g. "summarize the korea university file" → "korea university"
-    Returns None if the user asked for a generic full-doc summary.
-    """
     q = question.lower().strip()
     _GENERIC = {"my documents", "everything", "all", "them", ""}
 
@@ -84,5 +94,21 @@ def extract_summary_topic(question: str) -> str | None:
         if q.startswith(prefix):
             topic = question[len(prefix):].strip(" .")
             return None if topic.lower() in _GENERIC else topic
-
     return None
+
+
+def route(question: str) -> RoutePlan:
+    intent = classify(question)
+    if intent == Intent.LIST_FILES:
+        return RoutePlan(mode=ChatMode.LIST, intent=intent)
+    if intent == Intent.SUMMARIZE:
+        return RoutePlan(
+            mode=ChatMode.SUMMARIZE,
+            intent=intent,
+            summary_topic=extract_summary_topic(question),
+        )
+    if intent == Intent.TASKS:
+        return RoutePlan(mode=ChatMode.STRUCTURED, intent=intent, structured_kind="tasks")
+    if intent == Intent.ENTITIES:
+        return RoutePlan(mode=ChatMode.STRUCTURED, intent=intent, structured_kind="entities")
+    return RoutePlan(mode=ChatMode.QA, intent=intent)
