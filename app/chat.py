@@ -1,20 +1,27 @@
 """
-chat.py — orchestrator. Wires intent → memory → retrieval → context → LLM.
+chat.py — orchestrator. Wires intent → memory → retrieval → enrichment → context → LLM.
 
 This file should stay thin. Business logic lives in:
-  intent.py    classify question
-  memory.py    query expansion + chat history
-  retriever.py hybrid BM25 + vector + reranker
-  context.py   prompt context + source citations
+  intent.py      classify question
+  memory.py      query expansion + chat history
+  retriever.py   hybrid BM25 + vector + dedup + reranker
+  enrichment.py  confidence, entities, tasks
+  context.py     prompt context + source citations
 """
 import os
 
 from llama_index.core import Settings
 from llama_index.core.llms import ChatMessage, MessageRole
 
-from app.context  import build_context, build_sources
-from app.intent   import Intent, classify, extract_summary_topic
-from app.memory   import ConversationMemory
+from app.context import build_context, build_sources
+from app.enrichment import (
+    EnrichmentResult,
+    enrich_hits,
+    format_entities_answer,
+    format_tasks_answer,
+)
+from app.intent import Intent, classify, extract_summary_topic
+from app.memory import ConversationMemory
 from app.retriever import HybridRetriever
 
 FOLDER = "./my_folder"
@@ -81,7 +88,6 @@ def _llm(question: str, context: str, system: str) -> str:
     raw  = Settings.llm.chat(msgs)
     text = str(raw.message.content if hasattr(raw, "message") else raw)
 
-    # Strip any special tokens Qwen or other models might leak
     for tok in (
         "<|begin_of_text|>", "<|end_of_text|>", "<|eot_id|>",
         "<|start_header_id|>", "<|end_header_id|>",
@@ -95,21 +101,46 @@ def _llm(question: str, context: str, system: str) -> str:
     return text
 
 
-# ── Core retrieve-and-answer helper ──────────────────────────────────────────
-def _answer(index, query: str, intent: Intent) -> tuple[str, list]:
+def _retrieve_and_enrich(index, query: str) -> EnrichmentResult:
     hits = _retriever.retrieve(index, query)
-    if not hits:
-        return _GATE, []
-    context = build_context(hits)
+    return enrich_hits(query, hits)
+
+
+# ── Core retrieve-and-answer helper ──────────────────────────────────────────
+def _answer(
+    index,
+    query: str,
+    intent: Intent,
+) -> tuple[str, list, dict]:
+    enriched = _retrieve_and_enrich(index, query)
+    if not enriched.hits:
+        return _GATE, [], enriched.as_metadata()
+
+    context = build_context(enriched.hits)
     answer  = _llm(query, context, _PROMPTS[intent]) or (
         "Empty response from the model. Try a shorter question."
     )
-    return answer, build_sources(hits)
+    return answer, build_sources(enriched.hits), enriched.as_metadata()
+
+
+def _answer_structured(
+    index,
+    query: str,
+    formatter,
+) -> tuple[str, list, dict]:
+    """Retrieve, enrich, return formatted text (no LLM)."""
+    enriched = _retrieve_and_enrich(index, query)
+    if not enriched.hits:
+        return _GATE, [], enriched.as_metadata()
+    answer = formatter(enriched)
+    if _memory:
+        _memory.add_turn(query, answer)
+    return answer, build_sources(enriched.hits), enriched.as_metadata()
 
 
 # ── Main entry point ──────────────────────────────────────────────────────────
-def ask(engine, index, question: str) -> tuple[str, list]:
-    """Route question → retrieval → LLM → (answer, sources)."""
+def ask(engine, index, question: str) -> tuple[str, list, dict]:
+    """Route question → retrieval → enrichment → response + metadata."""
     del engine  # unused; kept for api.py compatibility
 
     intent = classify(question)
@@ -122,8 +153,8 @@ def ask(engine, index, question: str) -> tuple[str, list]:
         ]
         if found:
             body = f"I have {len(found)} file(s) indexed:\n" + "\n".join(f"• {fn}" for fn in found)
-            return (body, [])
-        return (_NO_DOCS, [])
+            return body, [], {}
+        return _NO_DOCS, [], {}
 
     # ── Path B: summarize ─────────────────────────────────────────────────────
     if intent == Intent.SUMMARIZE:
@@ -138,18 +169,38 @@ def ask(engine, index, question: str) -> tuple[str, list]:
                     f"I have {len(found)} document(s). "
                     "Ask me to summarise a specific file or topic."
                 )
-                return (hint, [])
-            return (_NO_DOCS, [])
+                return hint, [], {}
+            return _NO_DOCS, [], {}
         _memory.update(topic)
         return _answer(index, question, Intent.SUMMARIZE)
 
-    # ── Path C: locate doc ────────────────────────────────────────────────────
+    # ── Path C: tasks (structured, no LLM) ────────────────────────────────────
+    if intent == Intent.TASKS:
+        expanded = _memory.expand_query(question)
+        _memory.update(question)
+        return _answer_structured(
+            index,
+            expanded,
+            lambda e: format_tasks_answer(e.tasks),
+        )
+
+    # ── Path D: entities (structured, no LLM) ─────────────────────────────────
+    if intent == Intent.ENTITIES:
+        expanded = _memory.expand_query(question)
+        _memory.update(question)
+        return _answer_structured(
+            index,
+            expanded,
+            lambda e: format_entities_answer(e.entities),
+        )
+
+    # ── Path E: locate doc ────────────────────────────────────────────────────
     if intent == Intent.LOCATE_DOC:
         expanded = _memory.expand_query(question)
         _memory.update(question)
         return _answer(index, expanded, Intent.LOCATE_DOC)
 
-    # ── Path D: normal Q&A ────────────────────────────────────────────────────
+    # ── Path F: normal Q&A ────────────────────────────────────────────────────
     expanded = _memory.expand_query(question)
     _memory.update(question)
     return _answer(index, expanded, Intent.QA)

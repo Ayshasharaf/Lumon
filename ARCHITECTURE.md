@@ -1,295 +1,281 @@
-# LocalLens — How It Works (visual guide)
+# ChatFolder (Lumon) — RAG Architecture
 
-> **In one sentence:** You drop files in a folder → the app turns them into searchable “meaning maps” → your questions pull the best matching pieces → a **local AI** answers using only those pieces.
+## What type of RAG is this?
 
----
+This project implements a **local, document-grounded Q&A stack** built from several well-known RAG patterns combined into one pipeline. It is **not** graph RAG, agentic multi-hop RAG, or HyDE.
 
-## At a glance
+| Pattern | Present? | How |
+|--------|----------|-----|
+| **Naive / standard RAG** | Yes | Retrieve chunks → build prompt context → single LLM call |
+| **Hybrid RAG** (dense + sparse) | Yes | Vector similarity (BGE) **+** BM25 keyword search |
+| **Fusion RAG** | Yes | **Reciprocal Rank Fusion (RRF)** merges the two ranked lists |
+| **Reranked RAG** | Yes | Cross-encoder (`BAAI/bge-reranker-base`) re-scores candidates before generation |
+| **Parent–child / small-to-big RAG** | Yes | Index **child** chunks (128 tokens); prompt uses **parent** chunks (512 tokens) |
+| **Conversational RAG** (light) | Partial | Last-topic query expansion + `ChatMemoryBuffer` for follow-ups (no LLM query rewrite) |
+| **Intent-routed RAG** | Yes | Rule-based intents change prompts or skip retrieval entirely |
 
-```
-  YOU                         LOCAL LENS                         YOUR PC
-  ---                         ----------                         -------
-
-  "What's in my               ┌─────────────┐
-   Korea doc?"        ──────► │  my_folder/ │  ◄── PDFs, TXT, etc.
-                              └──────┬──────┘
-                                     │ read & chunk
-                                     ▼
-                              ┌─────────────┐
-                              │  ./storage  │  ◄── vector index (searchable)
-                              └──────┬──────┘
-                                     │ find similar text
-                                     ▼
-                              ┌─────────────┐
-                              │ Local LLM   │  ◄── LM Studio / .env
-                              │ (optional)  │
-                              └──────┬──────┘
-                                     │
-  answer + sources         ◄───────┘
-```
-
-| Piece | Plain English | Folder / file |
-|-------|---------------|---------------|
-| Your documents | Files you want to chat with | `my_folder/` |
-| The “brain’s index cards” | Searchable chunks + embeddings | `./storage/` |
-| Change tracker | “Did this file change?” | `tracked_files.json` |
-| The chat brain | Routes questions + calls AI | `app/chat.py` |
-| The librarian | Loads, chunks, indexes files | `app/indexer.py` |
+**Short label:** *Hybrid parent–child RAG with RRF fusion and cross-encoder reranking*, served over a local folder via FastAPI.
 
 ---
 
-## What is this called?
+## End-to-end system view
 
-```
-┌──────────────────────────────────────────────────────────────────┐
-│  RAG  =  Retrieval-Augmented Generation                          │
-│                                                                  │
-│   RETRIEVE          +         AUGMENT          +      GENERATE   │
-│   (search docs)               (attach to prompt)      (AI reply) │
-└──────────────────────────────────────────────────────────────────┘
-```
+```mermaid
+flowchart TB
+    subgraph Client
+        UI[Web UI / ui/index.html]
+    end
 
-| Buzzword | Think of it as… |
-|----------|-----------------|
-| **RAG** | Google your own files, then ask AI to answer using only those hits |
-| **Vector index** | A search index that understands *meaning*, not just exact words |
-| **Embedding** | Turning a sentence into numbers so “similar ideas” sit close together |
-| **Chunk** | A small slice of a long document (easier to search than whole PDFs) |
-| **Semantic search** | “Find stuff about scholarships” even if the doc never says that word |
-| **Context chat** | Every question: search first → paste best chunks → then ask the LLM |
-| **Retrieval-only** | Search only — no AI write-up (fast) |
+    subgraph API["FastAPI (app/api.py)"]
+        ASK["POST /ask"]
+        UP["POST /upload"]
+        FW[File watcher]
+    end
+
+    subgraph Ingest["Indexing (offline / on change)"]
+        MF[(my_folder/)]
+        LD[loaders.py<br/>PDF + other files]
+        PC[Parent–child chunking<br/>512 parent / 128 child]
+        VEC[(VectorStoreIndex<br/>LlamaIndex + BGE-small)]
+        BM25[(BM25Okapi + corpus.pkl)]
+        PAR[(parents.json)]
+        MF --> LD --> PC
+        PC --> VEC
+        PC --> BM25
+        PC --> PAR
+    end
+
+    subgraph Query["Query path (app/chat.py)"]
+        INT[intent.py<br/>rule-based classify]
+        MEM[memory.py<br/>topic + chat buffer]
+        RET[retriever.py<br/>HybridRetriever]
+        ENR[enrichment.py<br/>confidence + entities + tasks]
+        CTX[context.py<br/>child → parent context]
+        LLM[OpenAI-compatible LLM]
+    end
+
+    UI --> ASK
+    UP --> MF
+    FW --> MF
+    ASK --> INT
+    INT -->|LIST_FILES| SKIP[No retrieval — list folder]
+    INT -->|QA / LOCATE / SUMMARIZE| MEM
+    MEM --> RET
+    RET --> VEC
+    RET --> BM25
+    RET --> ENR
+    ENR --> CTX
+    CTX --> PAR
+    CTX --> LLM
+    LLM --> ASK
+```
 
 ---
 
-## Part 1 — When you add a file
-
-**What happens:** file → text → small pieces → numbers → saved index.
+## Retrieval pipeline (core RAG)
 
 ```mermaid
 flowchart LR
-    A["my_folder<br/>new file"] --> B["Read text<br/>loaders.py"]
-    B --> C["Split into chunks<br/>~256 chars"]
-    C --> D["Embed each chunk<br/>MiniLM model"]
-    D --> E["Save to<br/>./storage"]
+    Q[User query<br/>possibly expanded] --> V[Vector top-10<br/>BGE-small-en-v1.5]
+    Q --> B[BM25 top-10<br/>stemmed tokens]
+
+    V --> RRF[RRF merge<br/>k=60, max 15]
+    B --> RRF
+
+    RRF --> META[Attach metadata<br/>source, page, parent_id]
+    META --> DED[Deduplicate<br/>Jaccard ≥ 0.85]
+    DED --> RER[Cross-encoder rerank<br/>bge-reranker-base]
+    RER --> ENR2[enrichment.py<br/>confidence · entities · tasks]
+    ENR2 --> TH{score ≥ 0.30?}
+    TH -->|yes, top 3| HITS[Hits]
+    TH -->|no| GATE[Empty hits → gate message]
+
+    HITS --> EXP[Expand to parent text<br/>context.py]
+    EXP --> PROMPT[LLM with citations prompt]
 ```
 
-```
-  my_folder/report.pdf
-        │
-        │  ① READ          loaders.py  (PDF → plain text)
-        ▼
-  "Korea University offers..."
-        │
-        │  ② CHOP           SentenceSplitter
-        ▼
-  [chunk 1] [chunk 2] [chunk 3] ...
-        │
-        │  ③ NUMBER-IZE     embedding model (meaning → vector)
-        ▼
-  ./storage/  ←────────────  saved for fast search later
-        │
-        │  ④ REMEMBER HASH  tracked_files.json
-        ▼
-  "report.pdf hasn't changed" → skip re-index next time
-```
+### Retrieval constants (from `app/retriever.py`)
 
-**Auto-refresh:** `watcher.py` notices new/changed files → runs `sync_new_files()` → only changed files get re-indexed.
-
-```
-  File saved in my_folder/
-           │
-           │  (2 sec debounce)
-           ▼
-  sync_new_files()  ──►  insert new chunks  ──►  persist ./storage
-```
+| Stage | Setting |
+|-------|---------|
+| Vector top-k | 10 |
+| BM25 top-k | 10 |
+| RRF `k` | 60 |
+| Post-fusion cap | 15 |
+| Rerank output | top 3 |
+| Minimum rerank score | 0.30 |
 
 ---
 
-## Part 2 — When you ask a question
-
-**The router:** `ask()` in `chat.py` picks the **cheapest** path that still makes sense.
-
-```
-                         YOUR QUESTION
-                              │
-              ┌───────────────┼───────────────┐
-              │               │               │
-              ▼               ▼               ▼
-        ┌──────────┐   ┌──────────┐   ┌──────────────┐
-        │ PATH A   │   │ PATH B   │   │ PATH C       │
-        │ List /   │   │ "Which   │   │ Normal Q&A   │
-        │ catalog  │   │  file    │   │              │
-        │          │   │  about   │   │              │
-        │          │   │  X?"     │   │              │
-        └────┬─────┘   └────┬─────┘   └──────┬───────┘
-             │              │                │
-             │              │                │
-        scan folder    vector search     vector search
-        on disk        ONLY              + LOCAL LLM
-             │              │                │
-             ▼              ▼                ▼
-        file names      ranked            full answer
-        (no AI)         snippets          + sources
-                        (no AI)
-```
-
-### Path comparison
-
-| | Path A — Catalog | Path B — Find doc | Path C — Full RAG |
-|---|------------------|-------------------|-------------------|
-| **You ask** | “What files do you have?” | “Do I have a file about Korea?” | “What are the eligibility rules?” |
-| **Uses index?** | No | Yes | Yes |
-| **Uses LLM?** | No | No | Yes |
-| **Speed** | Instant | Fast | Slower (GPU) |
-| **Example output** | Bullet list of filenames | Snippets + similarity scores | Natural language answer |
+## Indexing: parent–child chunking
 
 ```mermaid
-flowchart TD
-    Q([You ask a question]) --> A{About listing<br/>all files?}
-    A -->|yes| P1[Scan my_folder/]
-    A -->|no| B{About which<br/>file matches a topic?}
-    B -->|yes| P2[Vector search only]
-    B -->|no| P3[Search + Local LLM]
-    P1 --> R1([File list])
-    P2 --> R2([Ranked snippets])
-    P3 --> R3([AI answer + sources])
+flowchart TB
+    DOC[Document page / file] --> P1[Parent chunk ~512 tokens]
+    P1 --> C1[Child 1 ~128 tokens]
+    P1 --> C2[Child 2]
+    P1 --> C3[Child …]
+
+    C1 & C2 & C3 --> IDX[Vector index<br/>embed children only]
+    C1 & C2 & C3 --> LEX[BM25 corpus<br/>same child texts]
+    P1 --> STORE[parents.json<br/>parent_id → full parent text]
 ```
+
+**Why:** Small chunks improve retrieval precision; larger parents give the LLM enough surrounding context without stuffing the whole document.
 
 ---
 
-## Part 3 — Full RAG (Path C) step by step
-
-This is the default for real questions.
-
-```
-  Step 1   EMBED YOUR QUESTION
-           "What are the requirements?"  →  [0.12, -0.44, ...]
-
-  Step 2   SEARCH ./storage
-           Find top K chunks that "feel" closest in meaning
-           (SIMILARITY_TOP_K, default 2)
-
-  Step 3   BUILD PROMPT
-           ┌─────────────────────────────────────┐
-           │ System: "Use ONLY this context…"   │
-           │ Context: [chunk from doc A]         │
-           │          [chunk from doc B]         │
-           │ Memory:  last few chat turns        │
-           │ User:    your question              │
-           └─────────────────────────────────────┘
-
-  Step 4   LOCAL LLM (LM Studio via .env)
-           Writes a short answer citing your files
-
-  Step 5   RETURN
-           answer text  +  source filenames + scores
-```
+## Query orchestration & intents
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    participant You
-    participant Chat as chat.py
-    participant Index as ./storage
-    participant LLM as Local LLM
+stateDiagram-v2
+    [*] --> Classify: question
 
-    You->>Chat: question
-    Chat->>Index: similarity search
-    Index-->>Chat: best chunks
-    Chat->>LLM: chunks + question + memory
-    LLM-->>Chat: answer
-    Chat-->>You: answer + which files were used
+    Classify --> ListFiles: LIST_FILES triggers
+    Classify --> Summarize: SUMMARIZE triggers
+    Classify --> Locate: LOCATE_DOC triggers
+    Classify --> QA: default
+
+    ListFiles --> [*]: os.walk my_folder (no RAG)
+
+    Summarize --> Memory: save topic
+    Locate --> Memory: expand_query + save topic
+    QA --> Memory: expand_query + save topic
+
+    Memory --> Retrieve: HybridRetriever
+    Retrieve --> Context: build_context + build_sources
+    Context --> Generate: intent-specific system prompt
+    Generate --> [*]: answer + sources
 ```
 
-**Built by** `build_chat_engine()`:
-
-- `ChatMemoryBuffer` — remembers recent turns
-- `chat_mode="context"` — always retrieves before answering
-- System prompt — “LocalLens”, docs only, keep it short
+| Intent | Retrieval? | System prompt focus |
+|--------|------------|------------------------|
+| `LIST_FILES` | No | Enumerate indexed files |
+| `QA` | Yes | Answer with `[file, p.N]` citations |
+| `LOCATE_DOC` | Yes | Which files mention the topic |
+| `SUMMARIZE` | Yes | Bullet summary with citations |
 
 ---
 
-## Part 4 — How the app starts
+## Component map
 
-```
-  python main.py web     OR     python main.py cli
-              │                        │
-              └────────────┬───────────┘
-                           ▼
-              ┌────────────────────────┐
-              │ load_or_create_index() │  load ./storage or build new
-              └───────────┬────────────┘
-                          ▼
-              ┌────────────────────────┐
-              │ sync_new_files()     │  index anything new/changed
-              └───────────┬────────────┘
-                          ▼
-              ┌────────────────────────┐
-              │ build_chat_engine()  │  ready to chat
-              └───────────┬────────────┘
-                          ▼
-              ┌────────────────────────┐
-              │ start_watcher()      │  watch my_folder/ forever
-              └───────────┬────────────┘
-                          ▼
-              ┌────────────────────────┐
-              │ Web UI :8000         │  or CLI input loop
-              │ POST /ask            │
-              └────────────────────────┘
+```mermaid
+graph LR
+    subgraph app
+        api[api.py]
+        chat[chat.py]
+        intent[intent.py]
+        memory[memory.py]
+        retriever[retriever.py]
+        context[context.py]
+        indexer[indexer.py]
+        loaders[loaders.py]
+        watcher[watcher.py]
+    end
+
+    api --> chat
+    chat --> intent
+    chat --> memory
+    chat --> retriever
+    chat --> context
+    retriever --> indexer
+    context --> indexer
+    indexer --> loaders
+    api --> watcher
+    watcher --> indexer
 ```
 
-### File map (who does what)
+| Module | Role |
+|--------|------|
+| `indexer.py` | Embeddings, chunking, vector persist, BM25 rebuild |
+| `retriever.py` | Hybrid retrieve → RRF → rerank |
+| `context.py` | Parent expansion + citation list for API |
+| `chat.py` | Intent routing, memory, LLM call |
+| `memory.py` | Vague follow-up expansion + chat history |
+| `intent.py` | Keyword intent classification (no LLM) |
+| `loaders.py` | PDF via pypdf; other files via SimpleDirectoryReader |
+| `api.py` | HTTP + file upload + watcher hook |
 
-```
-ChatFolder/
-│
-├── my_folder/          ← YOU put documents here
-├── storage/            ← machine-readable search index
-├── tracked_files.json  ← which files already indexed
-│
-├── main.py             ← entry: web or cli
-├── cli.py              ← terminal chat
-│
-└── app/
-    ├── loaders.py      ← file → text
-    ├── indexer.py      ← chunk + embed + save
-    ├── watcher.py      ← auto re-index on changes
-    ├── chat.py         ← route question + RAG
-    └── api.py          ← HTTP: /ask, /upload, /files
+**Post-retrieval enrichment** (`enrichment.py` orchestrates):
+
+| Module | Where | Role |
+|--------|-------|------|
+| `deduplication.py` | `retriever.py` (before rerank) | Merge exact/near-duplicate chunks |
+| `confidence.py` | `enrichment.py` | Score hits; optional filter via `CONFIDENCE_MIN` |
+| `entities.py` | `enrichment.py` | Extract people/projects/dates from hits |
+| `tasks.py` | `enrichment.py` | Extract action items from hits |
+
+API returns `metadata: { entities, tasks, warnings, confidence }`. Intents `TASKS` and `ENTITIES` return structured answers without an LLM call.
+
+---
+
+## Data stores
+
+```mermaid
+flowchart LR
+    subgraph Disk
+        MF[my_folder/]
+        ST[storage/<br/>LlamaIndex persist]
+        PJ[parents.json]
+        B25[bm25_index.pkl + bm25_corpus.pkl]
+        TF[tracked_files.json]
+    end
+
+    MF --> ST
+    ST --> PJ
+    ST --> B25
+    MF --> TF
 ```
 
 ---
 
-## Settings that matter (`.env`)
+## Technology stack
 
-```
-  LLM side                         Search side
-  ─────────                        ───────────
-  LLM_BASE_URL      ──┐            SIMILARITY_TOP_K  (how many chunks)
-  LLM_MODEL           ├── AI       MEMORY_TOKEN_LIMIT (chat history)
-  LLM_MAX_TOKENS    ──┘            CHUNK_SIZE / CHUNK_OVERLAP
-
-  EMBED_DEVICE        cpu | cuda | mps
-  EMBED_BATCH_SIZE    speed vs memory
-```
-
-| If you want… | Tweak… |
-|--------------|--------|
-| Faster replies | Lower `LLM_MAX_TOKENS`; use Path B phrasing for “which file…” |
-| More context per answer | Raise `SIMILARITY_TOP_K` (slightly slower) |
-| Better PDF recall | Smaller `CHUNK_SIZE` or more overlap |
-| GPU embeddings | `EMBED_DEVICE=cuda` |
+| Layer | Choice |
+|-------|--------|
+| Framework | LlamaIndex (`VectorStoreIndex`, `SentenceSplitter`) |
+| Dense embeddings | `BAAI/bge-small-en-v1.5` (HuggingFace) |
+| Sparse retrieval | `rank_bm25.BM25Okapi` + NLTK stem/stop (optional) |
+| Reranker | `BAAI/bge-reranker-base` (Sentence Transformers CrossEncoder) |
+| Generator | OpenAI-compatible chat API (`OpenAILike`) |
+| API / UI | FastAPI + static `ui/index.html` |
 
 ---
 
-## Cheat sheet
+## ASCII summary (one screen)
 
 ```
-  ADD DOCS     →  drop in my_folder/  (or POST /upload)
-  ASK          →  POST /ask  or CLI
-  LIST FILES   →  "what files do you have?"     →  Path A
-  FIND TOPIC   →  "any file about scholarships?" →  Path B
-  DEEP Q&A     →  "summarize the requirements"   →  Path C (RAG)
+┌─────────────┐     ┌──────────────────────────────────────────────────┐
+│  my_folder  │────▶│ INGEST: load → parent/child split → embed children │
+└─────────────┘     │         → parents.json + BM25 + vector persist      │
+                    └──────────────────────────────────────────────────┘
+                                          │
+                    ┌─────────────────────▼────────────────────────────────┐
+                    │ QUERY: intent → (optional) memory expand              │
+                    │        → [vector ∥ BM25] → RRF → rerank → top hits    │
+                    │        → expand hits to PARENT text → LLM → answer    │
+                    └──────────────────────────────────────────────────────┘
 ```
 
-**Remember:** LocalLens is **private RAG** — your files stay on your machine; the AI only sees retrieved chunks, not the whole internet.
+---
+
+## Compared to other RAG families
+
+| Approach | This project |
+|----------|----------------|
+| **Graph RAG** (entities + relations) | No — flat chunks only |
+| **Agentic RAG** (tool loop, multi-step) | No — single retrieve + generate |
+| **HyDE** (hypothetical doc embedding) | No |
+| **Multi-query / decomposition** | No — one expanded query string |
+| **Hybrid + rerank** | **Yes** — primary differentiator |
+| **Parent–child retrieval** | **Yes** |
+
+---
+
+## Running the stack
+
+```bash
+python main.py web   # http://localhost:8000
+```
+
+Documents go in `my_folder/`; the watcher and upload endpoint trigger `sync_new_files()` and BM25 reload.

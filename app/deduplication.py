@@ -71,7 +71,8 @@ class ResultDeduplicator:
                 unique_hits[duplicate_idx] = merged_hit
                 merged_count += 1
                 merge_log.append(
-                    f"Near-duplicate merged: {hit.get('source')} → {existing.get('source')}"
+                    f"Near-duplicate merged: {hit.get('source')} → "
+                    f"{unique_hits[duplicate_idx].get('source')}"
                 )
             else:
                 unique_hits.append(hit)

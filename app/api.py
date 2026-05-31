@@ -70,18 +70,19 @@ class Question(BaseModel):
 @app.post("/ask")
 def ask_question(body: Question):
     if not body.question.strip():
-        return {"answer": "Please ask a question.", "sources": []}
+        return {"answer": "Please ask a question.", "sources": [], "metadata": {}}
     try:
         result = ask(engine, index, body.question)
-        answer  = result[0]
-        sources = result[1] if len(result) > 1 else []
-        return {"answer": answer, "sources": sources}
+        answer   = result[0]
+        sources  = result[1] if len(result) > 1 else []
+        metadata = result[2] if len(result) > 2 else {}
+        return {"answer": answer, "sources": sources, "metadata": metadata}
     except Exception as e:
         print(f"\n[ERROR] ask() failed for question: {body.question!r}")
         traceback.print_exc()
         return JSONResponse(
             status_code=500,
-            content={"answer": f"Internal error: {str(e)}", "sources": []}
+            content={"answer": f"Internal error: {str(e)}", "sources": [], "metadata": {}}
         )
 
 

@@ -137,6 +137,11 @@ class ConfidenceScorer:
         If hit appears in both vector + BM25 results, boost confidence.
         Uses: presence across multiple pipelines.
         """
+        if hit.get("_from_vector") and hit.get("_from_bm25"):
+            return 1.0
+        if hit.get("_from_vector") or hit.get("_from_bm25"):
+            return 0.55
+
         if not all_hits:
             return 0.5
 

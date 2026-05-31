@@ -9,6 +9,8 @@ class Intent(Enum):
     LIST_FILES = "list"
     LOCATE_DOC = "locate"
     SUMMARIZE  = "summarize"
+    TASKS      = "tasks"
+    ENTITIES   = "entities"
     QA         = "qa"
 
 
@@ -24,6 +26,18 @@ _LOCATE_TRIGGERS = (
     "where is", "where does", "mentions", "talks about", "covers",
     "contains information about", "find the file", "do i have a file",
     "got a file",
+)
+
+_TASK_TRIGGERS = (
+    "action items", "action item", "todo list", "to-do list",
+    "what tasks", "any tasks", "open tasks", "my tasks",
+    "deadlines", "due dates", "assigned to",
+)
+
+_ENTITY_TRIGGERS = (
+    "who is mentioned", "who are mentioned", "what people",
+    "who appears", "who is in", "named entities", "entities in",
+    "what projects", "which projects", "people mentioned",
 )
 
 _SUMMARY_TRIGGERS = (
@@ -45,10 +59,19 @@ def classify(question: str) -> Intent:
         return Intent.SUMMARIZE
     if any(t in q for t in _LOCATE_TRIGGERS):
         return Intent.LOCATE_DOC
+    if any(t in q for t in _TASK_TRIGGERS):
+        return Intent.TASKS
+    if any(t in q for t in _ENTITY_TRIGGERS):
+        return Intent.ENTITIES
     return Intent.QA
 
 
 def extract_summary_topic(question: str) -> str | None:
+    """
+    Pull the actual topic out of a summary request.
+    e.g. "summarize the korea university file" → "korea university"
+    Returns None if the user asked for a generic full-doc summary.
+    """
     q = question.lower().strip()
     _GENERIC = {"my documents", "everything", "all", "them", ""}
 
@@ -56,13 +79,10 @@ def extract_summary_topic(question: str) -> str | None:
         "give me a summary of", "give a summary of",
         "summarize the", "summarise the",
         "summary of", "summary about",
-        "summarize my document", "summarise my document",
         "summarize", "summarise",
     ):
         if q.startswith(prefix):
             topic = question[len(prefix):].strip(" .")
-            if topic.lower().endswith(".pdf"):
-                topic = topic[:-4].strip()
             return None if topic.lower() in _GENERIC else topic
 
     return None

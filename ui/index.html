@@ -81,6 +81,9 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 
 .srcs{display:flex;flex-wrap:wrap;gap:4px;padding:0 2px}
 .src{font-size:10px;color:var(--a2);background:var(--abg);border:1px solid var(--aborder);padding:3px 7px;border-radius:4px;display:flex;align-items:center;gap:4px}
+.meta{margin-top:6px;padding:0 2px;font-size:10px;color:var(--t3);line-height:1.5}
+.meta-warn{color:#f59e0b;margin-bottom:4px}
+.meta-tag{display:inline-block;margin:2px 4px 0 0;padding:2px 6px;border-radius:4px;background:var(--bg3);border:1px solid var(--b);color:var(--t2)}
 
 .typing-wrap{display:flex;flex-direction:column;gap:4px;align-self:flex-start}
 .typing{display:flex;align-items:center;gap:3px;padding:12px 14px;background:var(--bg2);border:1px solid var(--b);border-radius:var(--r);border-bottom-left-radius:2px;width:fit-content}
@@ -161,6 +164,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
       <p>Ask anything about your documents. I'll find the answer and show the source.</p>
       <div class="chips">
         <button class="chip" onclick="chip(this)">What topics are covered?</button>
+        <button class="chip" onclick="chip(this)">What action items are in my docs?</button>
+        <button class="chip" onclick="chip(this)">Who is mentioned in my files?</button>
       </div>
     </div>
   </div>
@@ -212,11 +217,11 @@ async function send(){
   busy=true;sendBtn.disabled=true;
   dot.className='sdot loading';stxt.textContent='Thinking…';
   try{
-    const {answer,sources}=await(await fetch(`${API}/ask`,{
+    const {answer,sources,metadata={}}=await(await fetch(`${API}/ask`,{
       method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({question:q})
     })).json();
-    t.remove();addMsg('assistant',answer,sources);
+    t.remove();addMsg('assistant',answer,sources,metadata);
   }catch{
     t.remove();addMsg('assistant','Could not reach the server.');
   }finally{
@@ -249,13 +254,34 @@ function md(t){
     .replace(/\n/g,'<br>');
 }
 
-function addMsg(role,text,sources){
+function metaHtml(metadata){
+  if(!metadata)return '';
+  const parts=[];
+  if(metadata.warnings?.length){
+    parts.push(`<div class="meta-warn">${metadata.warnings.slice(0,3).join(' · ')}</div>`);
+  }
+  if(metadata.entities?.length){
+    const tags=metadata.entities.slice(0,8).map(e=>`<span class="meta-tag">${e.name} <span style="opacity:.6">${e.type}</span></span>`);
+    parts.push(`<div class="meta">Entities: ${tags.join('')}</div>`);
+  }
+  if(metadata.tasks?.length){
+    const tags=metadata.tasks.slice(0,5).map(t=>`<span class="meta-tag">${t.description.slice(0,40)}${t.description.length>40?'…':''}</span>`);
+    parts.push(`<div class="meta">Tasks: ${tags.join('')}</div>`);
+  }
+  if(metadata.confidence?.avg!=null){
+    parts.push(`<div class="meta">Match confidence: ${Math.round(metadata.confidence.avg*100)}%</div>`);
+  }
+  return parts.join('');
+}
+
+function addMsg(role,text,sources,metadata){
   const el=document.createElement('div');
   el.className=`msg ${role}`;
   el.innerHTML=`
     <div class="mlbl">${role==='user'?'You':'Lumon'}</div>
     <div class="mbub">${md(text)}</div>
-    ${sources?.length?`<div class="srcs">${sources.map(s=>`<div class="src"><i class="ti ti-file" style="font-size:11px" aria-hidden="true"></i>${s.file}${s.page?` · p.${s.page}`:''}</div>`).join('')}</div>`:''}`;
+    ${sources?.length?`<div class="srcs">${sources.map(s=>`<div class="src"><i class="ti ti-file" style="font-size:11px" aria-hidden="true"></i>${s.file}${s.page?` · p.${s.page}`:''}</div>`).join('')}</div>`:''}
+    ${role==='assistant'?metaHtml(metadata):''}`;
   msgs.appendChild(el);msgs.scrollTop=msgs.scrollHeight;
 }
 
