@@ -65,7 +65,8 @@ File change
     → re-chunk, re-embed, rebuild BM25, persist
 ```
 
-For diagrams, retrieval constants, and design rationale, see [ARCHITECTURE.md](ARCHITECTURE.md).
+For diagrams, retrieval constants, and design rationale, see [ARCHITECTURE.md](ARCHITECTURE.md).  
+For a full file-by-file code walkthrough, see [CODEBASE.md](CODEBASE.md).
 
 ## Project layout
 
