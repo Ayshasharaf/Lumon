@@ -12,9 +12,41 @@ This project implements a **local, document-grounded Q&A stack** built from seve
 | **Reranked RAG** | Yes | Cross-encoder (`BAAI/bge-reranker-base`) re-scores candidates before generation |
 | **Parent–child / small-to-big RAG** | Yes | Index **child** chunks (128 tokens); prompt uses **parent** chunks (512 tokens) |
 | **Conversational RAG** (light) | Partial | Last-topic query expansion + `ChatMemoryBuffer` for follow-ups (no LLM query rewrite) |
-| **Intent-routed RAG** | Yes | Rule-based intents change prompts or skip retrieval entirely |
+| **Intent-routed RAG** | Yes | Rule-based intents change prompts, skip retrieval, or return structured extractions |
 
 **Short label:** *Hybrid parent–child RAG with RRF fusion and cross-encoder reranking*, served over a local folder via FastAPI.
+
+---
+
+## Package layout
+
+All application code lives under **`lumon/`**. Configuration is centralized in **`config/settings.py`** (the only module that reads `os.getenv()`). Entry point: `main.py` → `lumon.api.app:app`.
+
+```
+lumon/
+├── api/                    # FastAPI app, lifespan, routes
+│   ├── app.py
+│   ├── state.py
+│   └── routes/             # ask, files, health
+├── chat/
+│   ├── router.py           # Intent + ChatMode (no pipeline imports)
+│   ├── engine.py           # ask(), retrieve → enrich → prompt → LLM
+│   └── memory.py           # Topic expansion + chat buffer
+├── ingest/
+│   ├── chunking.py         # Document load + parent/child split
+│   ├── indexer.py          # Vector index load/sync/persist
+│   ├── sync.py             # BM25, tracked files, IndexWorker, folder watcher
+│   └── orphans.py          # Orphan doc warnings after failed deletes
+├── retrieval/
+│   └── hybrid.py           # Vector + BM25 → RRF → dedup → rerank
+├── pipeline/
+│   ├── prompt.py           # Parent expansion, citations, LLM generation
+│   └── enrich.py           # Optional entity/task extraction from hits
+├── models/
+│   └── schemas.py          # Hit, Source, AskResponse
+└── observability/
+    └── logging.py          # Structlog JSON setup
+```
 
 ---
 
@@ -26,48 +58,49 @@ flowchart TB
         UI[Web UI / ui/index.html]
     end
 
-    subgraph API["FastAPI (app/api.py)"]
+    subgraph API["FastAPI (lumon/api/)"]
+        APP[app.py + lifespan]
         ASK["POST /ask"]
         UP["POST /upload"]
-        FW[File watcher]
+        HW[GET /health]
+        FW[IndexWorker + folder watcher]
     end
 
-    subgraph Ingest["Indexing (offline / on change)"]
+    subgraph Ingest["Indexing (on startup / file change)"]
         MF[(my_folder/)]
-        LD[loaders.py<br/>PDF + other files]
+        CH[ingest/chunking.py<br/>PDF + other files]
         PC[Parent–child chunking<br/>512 parent / 128 child]
         VEC[(VectorStoreIndex<br/>LlamaIndex + BGE-small)]
         BM25[(BM25Okapi + corpus.pkl)]
         PAR[(parents.json)]
-        MF --> LD --> PC
+        MF --> CH --> PC
         PC --> VEC
         PC --> BM25
         PC --> PAR
     end
 
-    subgraph Query["Query path (app/chat.py)"]
-        INT[intent.py<br/>rule-based classify]
-        MEM[memory.py<br/>topic + chat buffer]
-        RET[retriever.py<br/>HybridRetriever]
-        ENR[enrichment.py<br/>confidence + entities + tasks]
-        CTX[context.py<br/>child → parent context]
-        LLM[OpenAI-compatible LLM]
+    subgraph Query["Query path (lumon/chat/engine.py)"]
+        INT[chat/router.py<br/>rule-based classify]
+        MEM[chat/memory.py<br/>topic + chat buffer]
+        RET[retrieval/hybrid.py<br/>HybridRetriever]
+        ENR[pipeline/enrich.py<br/>entities + tasks]
+        PRM[pipeline/prompt.py<br/>parent context + LLM]
     end
 
     UI --> ASK
     UP --> MF
     FW --> MF
     ASK --> INT
-    INT -->|LIST_FILES| SKIP[No retrieval — list folder]
+    INT -->|LIST| SKIP[No retrieval — list folder]
+    INT -->|TASKS / ENTITIES| MEM
     INT -->|QA / LOCATE / SUMMARIZE| MEM
     MEM --> RET
     RET --> VEC
     RET --> BM25
     RET --> ENR
-    ENR --> CTX
-    CTX --> PAR
-    CTX --> LLM
-    LLM --> ASK
+    ENR --> PRM
+    PRM --> PAR
+    PRM --> ASK
 ```
 
 ---
@@ -76,34 +109,39 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-    Q[User query<br/>possibly expanded] --> V[Vector top-10<br/>BGE-small-en-v1.5]
-    Q --> B[BM25 top-10<br/>stemmed tokens]
+    Q[User query<br/>possibly expanded] --> V[Vector top-k<br/>BGE-small-en-v1.5]
+    Q --> B[BM25 top-n<br/>stemmed tokens]
 
     V --> RRF[RRF merge<br/>k=60, max 15]
     B --> RRF
 
     RRF --> META[Attach metadata<br/>source, page, parent_id]
     META --> DED[Deduplicate<br/>Jaccard ≥ 0.85]
-    DED --> RER[Cross-encoder rerank<br/>bge-reranker-base]
-    RER --> ENR2[enrichment.py<br/>confidence · entities · tasks]
-    ENR2 --> TH{score ≥ 0.30?}
+    DED --> PDED[Parent dedup<br/>one hit per parent_id]
+    PDED --> RER[Cross-encoder rerank<br/>bge-reranker-base]
+    RER --> TH{score ≥ 0.30?}
     TH -->|yes, top 3| HITS[Hits]
-    TH -->|no| GATE[Empty hits → gate message]
+    TH -->|no| GATE[Empty / fallback hit]
 
-    HITS --> EXP[Expand to parent text<br/>context.py]
-    EXP --> PROMPT[LLM with citations prompt]
+    HITS --> ENR[enrich.py<br/>optional entities + tasks]
+    ENR --> EXP[Expand to parent text<br/>prompt.py]
+    EXP --> PROMPT[LLM with intent-specific prompt]
 ```
 
-### Retrieval constants (from `app/retriever.py`)
+### Retrieval constants (`config/settings.py`)
 
-| Stage | Setting |
-|-------|---------|
-| Vector top-k | 10 |
-| BM25 top-k | 10 |
-| RRF `k` | 60 |
-| Post-fusion cap | 15 |
-| Rerank output | top 3 |
-| Minimum rerank score | 0.30 |
+| Stage | Setting | Default |
+|-------|---------|---------|
+| Vector top-k | `vector_top_k` | 10 |
+| BM25 top-n | `bm25_top_n` | 20 |
+| RRF `k` | `rrf_k` | 60 |
+| Post-fusion cap | `rrf_max` | 15 |
+| Rerank input cap | `rerank_input_cap` | 7 |
+| Rerank output | `rerank_top_k` | 3 |
+| Minimum rerank score | `rerank_min_score` | 0.30 |
+| Dedup similarity | `dedup_similarity_threshold` | 0.85 |
+
+Scoring for ranking is **only** from the cross-encoder (`Hit.score`). There is no separate confidence module.
 
 ---
 
@@ -123,6 +161,8 @@ flowchart TB
 
 **Why:** Small chunks improve retrieval precision; larger parents give the LLM enough surrounding context without stuffing the whole document.
 
+`lumon/ingest/indexer.py` orchestrates load, incremental sync, and persist. `lumon/ingest/sync.py` maintains BM25, `tracked_files.json`, runs background sync via `IndexWorker`, and watches `my_folder/` for changes (debounced 2s).
+
 ---
 
 ## Query orchestration & intents
@@ -131,9 +171,11 @@ flowchart TB
 stateDiagram-v2
     [*] --> Classify: question
 
-    Classify --> ListFiles: LIST_FILES triggers
-    Classify --> Summarize: SUMMARIZE triggers
-    Classify --> Locate: LOCATE_DOC triggers
+    Classify --> ListFiles: LIST_FILES
+    Classify --> Summarize: SUMMARIZE
+    Classify --> Locate: LOCATE_DOC
+    Classify --> Tasks: TASKS
+    Classify --> Entities: ENTITIES
     Classify --> QA: default
 
     ListFiles --> [*]: os.walk my_folder (no RAG)
@@ -141,19 +183,28 @@ stateDiagram-v2
     Summarize --> Memory: save topic
     Locate --> Memory: expand_query + save topic
     QA --> Memory: expand_query + save topic
+    Tasks --> Memory: expand_query + save topic
+    Entities --> Memory: expand_query + save topic
 
     Memory --> Retrieve: HybridRetriever
-    Retrieve --> Context: build_context + build_sources
-    Context --> Generate: intent-specific system prompt
-    Generate --> [*]: answer + sources
+    Retrieve --> Enrich: optional extraction
+    Enrich --> Context: build_prompt + generate_answer
+    Context --> [*]: answer + sources
+
+    Tasks --> Structured: format_tasks_answer (no LLM)
+    Entities --> Structured: format_entities_answer (no LLM)
 ```
 
-| Intent | Retrieval? | System prompt focus |
-|--------|------------|------------------------|
-| `LIST_FILES` | No | Enumerate indexed files |
-| `QA` | Yes | Answer with `[file, p.N]` citations |
-| `LOCATE_DOC` | Yes | Which files mention the topic |
-| `SUMMARIZE` | Yes | Bullet summary with citations |
+| Intent | Mode | Retrieval? | Generation |
+|--------|------|------------|------------|
+| `LIST_FILES` | `LIST` | No | File list from disk |
+| `QA` | `QA` | Yes | LLM with citation prompt |
+| `LOCATE_DOC` | `QA` | Yes | LLM — which files mention topic |
+| `SUMMARIZE` | `SUMMARIZE` | Yes | LLM — bullet summary with citations |
+| `TASKS` | `STRUCTURED` | Yes | Formatted action items (no LLM) |
+| `ENTITIES` | `STRUCTURED` | Yes | Formatted entity list (no LLM) |
+
+Use `POST /ask?enrich=true` to force entity/task extraction on any intent.
 
 ---
 
@@ -161,51 +212,75 @@ stateDiagram-v2
 
 ```mermaid
 graph LR
-    subgraph app
-        api[api.py]
-        chat[chat.py]
-        intent[intent.py]
-        memory[memory.py]
-        retriever[retriever.py]
-        context[context.py]
-        indexer[indexer.py]
-        loaders[loaders.py]
-        watcher[watcher.py]
+    subgraph lumon
+        subgraph api
+            app[api/app.py]
+            ask_r[api/routes/ask.py]
+            files_r[api/routes/files.py]
+            health_r[api/routes/health.py]
+        end
+        subgraph chat
+            engine[chat/engine.py]
+            router[chat/router.py]
+            memory[chat/memory.py]
+        end
+        subgraph retrieval
+            hybrid[retrieval/hybrid.py]
+        end
+        subgraph pipeline
+            prompt[pipeline/prompt.py]
+            enrich[pipeline/enrich.py]
+        end
+        subgraph ingest
+            indexer[ingest/indexer.py]
+            chunking[ingest/chunking.py]
+            sync[ingest/sync.py]
+        end
     end
 
-    api --> chat
-    chat --> intent
-    chat --> memory
-    chat --> retriever
-    chat --> context
-    retriever --> indexer
-    context --> indexer
-    indexer --> loaders
-    api --> watcher
-    watcher --> indexer
+    app --> engine
+    ask_r --> engine
+    files_r --> sync
+    engine --> router
+    engine --> memory
+    engine --> hybrid
+    engine --> enrich
+    engine --> prompt
+    hybrid --> indexer
+    prompt --> sync
+    indexer --> chunking
+    indexer --> sync
+    app --> sync
 ```
 
 | Module | Role |
 |--------|------|
-| `indexer.py` | Embeddings, chunking, vector persist, BM25 rebuild |
-| `retriever.py` | Hybrid retrieve → RRF → rerank |
-| `context.py` | Parent expansion + citation list for API |
-| `chat.py` | Intent routing, memory, LLM call |
-| `memory.py` | Vague follow-up expansion + chat history |
-| `intent.py` | Keyword intent classification (no LLM) |
-| `loaders.py` | PDF via pypdf; other files via SimpleDirectoryReader |
-| `api.py` | HTTP + file upload + watcher hook |
+| `lumon/api/app.py` | FastAPI factory, lifespan (models, index, watcher, worker) |
+| `lumon/api/routes/ask.py` | `POST /ask` → `engine.ask()` |
+| `lumon/api/routes/files.py` | Upload + list indexed files |
+| `lumon/api/routes/health.py` | Model/index status, orphan warnings |
+| `lumon/ingest/indexer.py` | Embeddings init, chunking, vector persist, incremental sync |
+| `lumon/ingest/chunking.py` | PDF via pypdf; other files via SimpleDirectoryReader |
+| `lumon/ingest/sync.py` | BM25 rebuild, tracked hashes, `IndexWorker`, file watcher |
+| `lumon/retrieval/hybrid.py` | Hybrid retrieve → RRF → text dedup → parent dedup → rerank |
+| `lumon/pipeline/prompt.py` | Parent expansion, source list, LLM call with timeout |
+| `lumon/pipeline/enrich.py` | Entity/task extractors + `enrich_with_metadata()` |
+| `lumon/chat/engine.py` | End-to-end `ask()` orchestration |
+| `lumon/chat/router.py` | Keyword intent classification (no LLM) |
+| `lumon/chat/memory.py` | Vague follow-up expansion + chat history |
+| `lumon/models/schemas.py` | `Hit`, `Source`, `AskResponse` contracts |
+| `config/settings.py` | Paths, retrieval limits, model names, env vars |
 
-**Post-retrieval enrichment** (`enrichment.py` orchestrates):
+**Post-retrieval enrichment** (`lumon/pipeline/enrich.py`):
 
-| Module | Where | Role |
-|--------|-------|------|
-| `deduplication.py` | `retriever.py` (before rerank) | Merge exact/near-duplicate chunks |
-| `confidence.py` | `enrichment.py` | Score hits; optional filter via `CONFIDENCE_MIN` |
-| `entities.py` | `enrichment.py` | Extract people/projects/dates from hits |
-| `tasks.py` | `enrichment.py` | Extract action items from hits |
+| Concern | Where | Role |
+|---------|-------|------|
+| Text dedup | `retrieval/hybrid.py` (before rerank) | Merge exact/near-duplicate chunks (Jaccard) |
+| Parent dedup | `pipeline/prompt.py` (before LLM) | One best-scoring hit per `parent_id` |
+| Entities | `pipeline/enrich.py` | Extract people/projects/dates/topics from hits |
+| Tasks | `pipeline/enrich.py` | Extract action items from hits |
 
-API returns `metadata: { entities, tasks, warnings, confidence }`. Intents `TASKS` and `ENTITIES` return structured answers without an LLM call.
+Structured intents return formatted text directly. Other intents use the LLM; enrichment metadata (`entities`, `tasks`) is available when extraction runs.
 
 ---
 
@@ -227,6 +302,8 @@ flowchart LR
     MF --> TF
 ```
 
+Paths are defined in `config/settings.py` (`folder`, `persist_dir`, etc.).
+
 ---
 
 ## Technology stack
@@ -239,6 +316,7 @@ flowchart LR
 | Reranker | `BAAI/bge-reranker-base` (Sentence Transformers CrossEncoder) |
 | Generator | OpenAI-compatible chat API (`OpenAILike`) |
 | API / UI | FastAPI + static `ui/index.html` |
+| Logging | `structlog` JSON to stdout (`lumon/observability/logging.py`) |
 
 ---
 
@@ -246,14 +324,14 @@ flowchart LR
 
 ```
 ┌─────────────┐     ┌──────────────────────────────────────────────────┐
-│  my_folder  │────▶│ INGEST: load → parent/child split → embed children │
-└─────────────┘     │         → parents.json + BM25 + vector persist      │
+│  my_folder  │────▶│ INGEST: chunking → parent/child split → embed children │
+└─────────────┘     │         → parents.json + BM25 + vector persist          │
                     └──────────────────────────────────────────────────┘
                                           │
                     ┌─────────────────────▼────────────────────────────────┐
-                    │ QUERY: intent → (optional) memory expand              │
-                    │        → [vector ∥ BM25] → RRF → rerank → top hits    │
-                    │        → expand hits to PARENT text → LLM → answer    │
+                    │ QUERY: router → (optional) memory expand              │
+                    │        → [vector ∥ BM25] → RRF → dedup → rerank       │
+                    │        → (optional) enrich → parent prompt → LLM       │
                     └──────────────────────────────────────────────────────┘
 ```
 
@@ -263,7 +341,7 @@ flowchart LR
 
 | Approach | This project |
 |----------|----------------|
-| **Graph RAG** (entities + relations) | No — flat chunks only |
+| **Graph RAG** (entities + relations) | No — flat chunks; entities are display-only extractions |
 | **Agentic RAG** (tool loop, multi-step) | No — single retrieve + generate |
 | **HyDE** (hypothetical doc embedding) | No |
 | **Multi-query / decomposition** | No — one expanded query string |
@@ -278,4 +356,4 @@ flowchart LR
 python main.py web   # http://localhost:8000
 ```
 
-Documents go in `my_folder/`; the watcher and upload endpoint trigger `sync_new_files()` and BM25 reload.
+Documents go in `my_folder/`; upload and the folder watcher enqueue sync via `IndexWorker`, which calls `sync_new_files()` and reloads BM25 on the request thread pool.
