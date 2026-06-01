@@ -8,6 +8,7 @@ from typing import NamedTuple
 import structlog
 from llama_index.core import Settings
 
+from lumon.chat.guardrails import INJECTION_REFUSAL, is_prompt_injection
 from lumon.chat.memory import ConversationMemory
 from lumon.chat.router import ChatMode, Intent, RoutePlan, route
 from lumon.ingest.indexer import FOLDER
@@ -210,6 +211,14 @@ def _list_indexed_files() -> list[str]:
     ]
 
 
+def _plan_uses_llm(plan: RoutePlan) -> bool:
+    if plan.mode in (ChatMode.LIST, ChatMode.STRUCTURED):
+        return False
+    if plan.mode == ChatMode.SUMMARIZE and not plan.summary_topic:
+        return False
+    return True
+
+
 def ask(
     engine,
     index,
@@ -219,6 +228,9 @@ def ask(
 ) -> AskResult:
     del engine
     plan = route(question)
+
+    if _plan_uses_llm(plan) and is_prompt_injection(question):
+        return _empty_result(answer=INJECTION_REFUSAL)
 
     if plan.mode == ChatMode.LIST:
         found = _list_indexed_files()

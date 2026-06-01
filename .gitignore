@@ -5,3 +5,15 @@ tracked_files.json
 __pycache__/
 *.pyc
 venv/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+venv/
+.venv/
+__pycache__/
+*.pyc
