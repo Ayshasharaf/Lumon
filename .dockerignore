@@ -1,0 +1,45 @@
+# Virtual environments (largest context offender)
+venv/
+.venv/
+ENV/
+env/
+
+# Local data — mount at runtime instead
+storage/
+my_folder/
+tracked_files.json
+
+# Secrets
+.env
+.env.local
+
+# Git / IDE
+.git/
+.gitignore
+.vscode/
+.idea/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Docs / dev-only (not needed in the image)
+NOTE.txt
+ARCHITECTURE.md
+CODEBASE.md
+exportcode.py
+tests/
+conftest.py
+
+# OS / temp
+.DS_Store
+*.swp
+*.tmp
+*.log
+.cache/

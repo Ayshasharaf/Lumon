@@ -8,24 +8,42 @@ from lumon.chat.engine import ask
 from lumon.api.state import state
 from lumon.models.schemas import AskResponse
 
-router = APIRouter()
+router = APIRouter() # creates a route container.
 log = structlog.get_logger(__name__)
 
 
 class Question(BaseModel):
     question: str
+"""
+Route(
+    path="/ask",
+    methods=["POST"],
+    endpoint=ask_question
+)
 
+"""
+
+"""
+FastAPI already gave you:
+
+body → parsed JSON ({"question": "..."})
+request → full HTTP request object
+"""
 
 @router.post("/ask")
 def ask_question(body: Question, request: Request):
-    request_id = structlog.contextvars.get_contextvars().get("request_id") or str(uuid.uuid4())
-    query = body.question.strip()
-
+    request_id = structlog.contextvars.get_contextvars().get("request_id") or str(uuid.uuid4()) 
+    #check if the id wxists if not create new uuid
+    query = body.question.strip() #clean user input by removing extra spaces.
+    #if user sends empty question return this and stop function execution here.
     if not query:
         return AskResponse(answer="Please ask a question.").model_dump()
+    
 
+  #Check query parameter (?enrich=true
     force_enrich = request.query_params.get("enrich", "").lower() in ("1", "true", "yes")
-    result = ask(state.engine, state.index, query, force_enrich=force_enrich)
+    result = ask(state.engine, state.index, query, force_enrich=force_enrich) #AI CALL
+    #ask() in engine.py is called here
     payload = AskResponse(
         answer=result.answer,
         sources=result.sources,
