@@ -10,3 +10,5 @@ python-dotenv
 watchdog
 pytest>=8.0
 structlog>=24.0
+python-multipart
+ python-docx

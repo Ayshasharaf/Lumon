@@ -44,18 +44,42 @@ class EntityExtractor:
     def __init__(self):
         # Common name prefixes
         self._name_prefixes = {"mr", "mrs", "ms", "dr", "prof", "sir", "lady"}
+
         # Project keywords (case-insensitive)
         self._project_keywords = {
-            "project", "initiative", "program", "workstream", "workgroup",
-            "team", "task force", "effort", "milestone", "sprint"
-        }
-        # Topic keywords
-        self._topic_keywords = {
-            "strategy", "planning", "design", "implementation", "review",
-            "analysis", "research", "evaluation", "meeting", "discussion"
+            "project",
+            "initiative",
+            "program",
+            "workstream",
+            "workgroup",
+            "team",
+            "task force",
+            "effort",
+            "milestone",
+            "sprint",
         }
 
-    def extract_from_text(self, text: str, source: str = "unknown", page: Optional[int] = None) -> list[Entity]:
+        # Topic keywords
+        self._topic_keywords = {
+            "strategy",
+            "planning",
+            "design",
+            "implementation",
+            "review",
+            "analysis",
+            "research",
+            "evaluation",
+            "meeting",
+            "discussion",
+        }
+
+    def extract_from_text(
+        self,
+        text: str,
+        source: str = "unknown",
+        page=None,
+        hit_score: float = 1.0,
+    ) -> list[Entity]:
         """
         Extract entities from a text chunk.
 
@@ -71,39 +95,47 @@ class EntityExtractor:
 
         # Extract people
         for person in self._extract_people(text):
-            entities.append(Entity(
-                name=person,
-                entity_type="PERSON",
-                sources=[(source, page)] if page else [(source, 0)],
-                confidence=0.7,
-            ))
+            entities.append(
+                Entity(
+                    name=person,
+                    entity_type="PERSON",
+                    sources=[(source, page)] if page else [(source, 0)],
+                    confidence=round(0.7 * hit_score, 3),
+                )
+            )
 
         # Extract projects
         for project in self._extract_projects(text):
-            entities.append(Entity(
-                name=project,
-                entity_type="PROJECT",
-                sources=[(source, page)] if page else [(source, 0)],
-                confidence=0.6,
-            ))
+            entities.append(
+                Entity(
+                    name=project,
+                    entity_type="PROJECT",
+                    sources=[(source, page)] if page else [(source, 0)],
+                    confidence=round(0.6 * hit_score, 3),
+                )
+            )
 
         # Extract dates
         for date_str in self._extract_dates(text):
-            entities.append(Entity(
-                name=date_str,
-                entity_type="DATE",
-                sources=[(source, page)] if page else [(source, 0)],
-                confidence=0.85,
-            ))
+            entities.append(
+                Entity(
+                    name=date_str,
+                    entity_type="DATE",
+                    sources=[(source, page)] if page else [(source, 0)],
+                    confidence=round(0.85 * hit_score, 3),
+                )
+            )
 
         # Extract topics
         for topic in self._extract_topics(text):
-            entities.append(Entity(
-                name=topic,
-                entity_type="TOPIC",
-                sources=[(source, page)] if page else [(source, 0)],
-                confidence=0.5,
-            ))
+            entities.append(
+                Entity(
+                    name=topic,
+                    entity_type="TOPIC",
+                    sources=[(source, page)] if page else [(source, 0)],
+                    confidence=round(0.5 * hit_score, 3),
+                )
+            )
 
         return entities
 
@@ -111,12 +143,16 @@ class EntityExtractor:
         """
         Extract likely person names using heuristics.
 
-        Looks for: Title + Capitalized Words, or repeated capitalized sequences
+        Looks for: Title + Capitalized Words, or repeated capitalized sequences.
         """
         people = []
 
         # Pattern: "Mr. John Smith", "Dr. Sarah Johnson"
-        title_pattern = r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sir|Lady)\.\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)"
+        title_pattern = (
+            r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sir|Lady)\.\s+"
+            r"([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)"
+        )
+
         for match in re.finditer(title_pattern, text):
             name = match.group(1).strip()
             if name and len(name) > 2:
@@ -125,6 +161,7 @@ class EntityExtractor:
         # Pattern: Capitalized words that repeat (likely names)
         # "John mentioned that John thinks..." → John
         capitalized = re.findall(r"\b([A-Z][a-z]+)\b", text)
+
         freq = {}
         for word in capitalized:
             if word not in {"The", "A", "I", "In", "On", "At", "This", "That"}:
@@ -200,8 +237,8 @@ class EntityIndexBuilder:
             text = hit.get("text", "")
             source = hit.get("source", "unknown")
             page = hit.get("page")
-
-            entities = self.extractor.extract_from_text(text, source, page)
+            hit_score = float(hit.get("score", 1.0))   # add this
+            entities = self.extractor.extract_from_text(text, source, page, hit_score=hit_score)
             self._merge_entities(entities)
 
     def _merge_entities(self, entities: list[Entity]) -> None:
@@ -485,8 +522,8 @@ class TaskIndex:
             text = hit.get("text", "")
             source = hit.get("source", "unknown")
             page = hit.get("page")
-
-            extracted = self.extractor.extract_from_text(text, source, page)
+            hit_score = float(hit.get("score", 1.0))
+            extracted = self.extractor.extract_from_text(text, source, page,)
             self.tasks.extend(extracted)
 
     def get_open_tasks(self) -> list[Task]:

@@ -22,15 +22,22 @@ def load_documents_from_paths(paths: list[str]) -> list[Document]:
     if not paths:
         return []
     pdfs = [p for p in paths if p.lower().endswith(".pdf")]
-    others = [p for p in paths if not p.lower().endswith(".pdf")]
+    docxs = [p for p in paths if p.lower().endswith(".docx")]
+    others = [p for p in paths if not p.lower().endswith((".pdf", ".docx"))]
     docs: list[Document] = []
     if others:
         docs.extend(SimpleDirectoryReader(input_files=others).load_data())
     for path in pdfs:
         docs.extend(_load_one_pdf(path))
+    for path in docxs:
+        docs.extend(_load_one_docx(path))
     for doc in docs:
         _ensure_source_page_metadata(doc)
+
     return docs
+   
+     
+
 
 
 def _ensure_source_page_metadata(doc: Document) -> None:
@@ -87,6 +94,34 @@ def _load_one_pdf(path: str) -> list[Document]:
             )
         )
     return docs
+
+def _load_one_docx(path: str) -> list[Document]:
+
+    try:
+        from docx import Document as DocxDocument
+    except ImportError as e:
+        raise ImportError("Install python-docx to index Word files: pip install python-docx") from e
+
+    basename = os.path.basename(path)
+    doc = DocxDocument(path)
+    full_text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+    
+    if not full_text.strip():
+        full_text = f"[No extractable text in docx: {basename}]"
+    
+    return [
+        Document(
+            text=full_text,
+            id_=path,
+            metadata={
+                "file_path": path,
+                "file_name": basename,
+                "file_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "source": basename,
+                "page": None,
+            },
+        )
+    ]
 
 
 def documents_to_nodes(documents) -> tuple[list[TextNode], dict[str, dict]]:

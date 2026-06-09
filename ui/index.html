@@ -8,27 +8,24 @@
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 :root{
-  --bg:#0d0d0d;--bg2:#161616;--bg3:#1f1f1f;--bg4:#282828;
-  --b:rgba(255,255,255,0.07);--b2:rgba(255,255,255,0.12);
-  --t:#ebebeb;--t2:#888;--t3:#4a4a4a;
-  --a:#7c6ff7;--a2:#a89cf7;--abg:rgba(124,111,247,0.1);--aborder:rgba(124,111,247,0.25);
-  --green:#3fcf8e;--r:8px;
+--bg:#0d0d0d;--bg2:#161616;--bg3:#1f1f1f;--bg4:#282828;
+--b:rgba(255,255,255,0.07);--b2:rgba(255,255,255,0.12);
+--t:#ebebeb;--t2:#888;--t3:#4a4a4a;
+--a:#7c6ff7;--a2:#a89cf7;--abg:rgba(124,111,247,0.1);--aborder:rgba(124,111,247,0.25);
+--green:#3fcf8e;--r:8px;
+--sidebar-w:240px;
 }
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--t);height:100vh;display:flex;overflow:hidden;font-size:14px}
 
-.sidebar{width:240px;min-width:240px;background:var(--bg2);border-right:1px solid var(--b);display:flex;flex-direction:column}
+/* ── sidebar ── */
+.sidebar{width:var(--sidebar-w);min-width:180px;max-width:380px;background:var(--bg2);border-right:1px solid var(--b);display:flex;flex-direction:column;position:relative;flex-shrink:0}
+.resize-handle{position:absolute;right:-3px;top:0;bottom:0;width:6px;cursor:col-resize;z-index:10;background:transparent;transition:background .15s}
+.resize-handle:hover,.resize-handle.dragging{background:var(--aborder)}
 .logo{padding:16px;border-bottom:1px solid var(--b);display:flex;align-items:center;gap:9px}
 .logo-icon{width:28px;height:28px;background:var(--abg);border:1px solid var(--aborder);border-radius:7px;display:grid;place-items:center;flex-shrink:0}
 .logo-name{font-size:13px;font-weight:600;letter-spacing:-.2px}
-.logo-tag{font-size:10px;color:var(--t3);margin-top:1px}
-
-.mbub li { line-height: 1.6; }
-.mbub ol, .mbub ul { margin: 8px 0; }
-.mbub strong { color: var(--t); font-weight: 500; }
-
 .s-sec{padding:12px;border-bottom:1px solid var(--b)}
 .s-lbl{font-size:10px;font-weight:500;letter-spacing:.7px;text-transform:uppercase;color:var(--t3);margin-bottom:9px}
-
 .drop{border:1px dashed var(--b2);border-radius:var(--r);padding:20px 12px;text-align:center;cursor:pointer;transition:all .18s;display:flex;flex-direction:column;align-items:center;gap:6px}
 .drop:hover,.drop.drag{border-color:var(--a);background:var(--abg)}
 .drop input{display:none}
@@ -36,34 +33,46 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 .drop p{font-size:12px;color:var(--t2)}
 .drop span{font-size:10px;color:var(--t3)}
 
+/* ── file list ── */
 .files{flex:1;overflow-y:auto;padding:8px}
 .files::-webkit-scrollbar{width:2px}
 .files::-webkit-scrollbar-thumb{background:var(--b2);border-radius:1px}
-.fitem{display:flex;align-items:center;gap:7px;padding:6px 7px;border-radius:5px;transition:background .12s}
+.fitem{display:flex;align-items:center;gap:7px;padding:6px 7px;border-radius:5px;transition:background .12s;cursor:pointer}
 .fitem:hover{background:var(--bg3)}
-.fdot{width:4px;height:4px;border-radius:50%;background:var(--a);flex-shrink:0}
-.fname{font-size:11px;color:var(--t2);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.fsize{font-size:10px;color:var(--t3)}
+.ficon{width:22px;height:22px;border-radius:4px;display:grid;place-items:center;flex-shrink:0;font-size:12px}
+.ficon.pdf{background:rgba(239,68,68,.12);color:#f87171}
+.ficon.docx{background:rgba(59,130,246,.12);color:#60a5fa}
+.ficon.txt,.ficon.md{background:rgba(124,111,247,.1);color:var(--a2)}
+.ficon.csv{background:rgba(63,207,142,.1);color:var(--green)}
+.ficon.default{background:var(--bg3);color:var(--t3)}
+.fmeta{flex:1;overflow:hidden;min-width:0}
+.fname{font-size:11px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block}
+.fstatus{font-size:10px;margin-top:2px;display:flex;align-items:center;gap:4px}
+.fstatus.indexing{color:#f59e0b}
+.fstatus.ready{color:var(--green)}
+.fstatus.error{color:#f87171}
+.fstatus.pending{color:var(--t3)}
+.fstatus i{font-size:10px}
+@keyframes spin{to{transform:rotate(360deg)}}
+.fstatus.indexing i{animation:spin 1s linear infinite}
 .no-files{font-size:11px;color:var(--t3);text-align:center;padding:16px 8px;line-height:1.7}
-
 .sbar{padding:10px 12px;border-top:1px solid var(--b);display:flex;align-items:center;gap:7px;margin-top:auto}
-.sdot{width:6px;height:6px;border-radius:50%;background:var(--t3);flex-shrink:0;transition:background .3s} /*gray by default*/
-.sdot.on{background:var(--green);box-shadow:0 0 5px rgba(63,207,142,.35)} /*green for readyy*/
-.sdot.loading{background:#f59e0b;animation:pulse 1s infinite} /*yellow for loading*/
-.sdot.indexing{background:#f59e0b;box-shadow:0 0 5px rgba(245,158,11,.35)} /*yellow for indexing*/
+.sdot{width:6px;height:6px;border-radius:50%;background:var(--t3);flex-shrink:0;transition:background .3s}
+.sdot.on{background:var(--green);box-shadow:0 0 5px rgba(63,207,142,.35)}
+.sdot.loading{background:#f59e0b;animation:pulse 1s infinite}
+.sdot.indexing{background:#f59e0b;box-shadow:0 0 5px rgba(245,158,11,.35)}
 .stxt{font-size:10px;color:var(--t3);cursor:default}
 
-.main{flex:1;display:flex;flex-direction:column;overflow:hidden}
-.hdr{padding:12px 20px;border-bottom:1px solid var(--b);display:flex;align-items:center;justify-content:space-between}
+/* ── main ── */
+.main{flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:0}
+.hdr{padding:12px 20px;border-bottom:1px solid var(--b);display:flex;align-items:center;justify-content:space-between;flex-shrink:0}
 .hdr-title{font-size:13px;font-weight:500}
 .hdr-sub{font-size:10px;color:var(--t3);margin-top:2px}
 .clear{font-size:11px;color:var(--t3);background:none;border:1px solid var(--b);padding:4px 10px;border-radius:5px;cursor:pointer;transition:all .12s}
 .clear:hover{border-color:var(--b2);color:var(--t2)}
-
 .msgs{flex:1;overflow-y:auto;padding:16px 20px;display:flex;flex-direction:column;gap:14px}
 .msgs::-webkit-scrollbar{width:2px}
 .msgs::-webkit-scrollbar-thumb{background:var(--b2);border-radius:1px}
-
 .welcome{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;text-align:center;padding:32px}
 .welcome-icon{width:40px;height:40px;background:var(--abg);border:1px solid var(--aborder);border-radius:10px;display:grid;place-items:center;margin-bottom:2px}
 .welcome h2{font-size:16px;font-weight:500}
@@ -72,6 +81,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 .chip{font-size:11px;color:var(--t2);border:1px solid var(--b2);padding:5px 11px;border-radius:20px;cursor:pointer;background:none;transition:all .12s}
 .chip:hover{border-color:var(--a);color:var(--a2);background:var(--abg)}
 
+/* ── messages ── */
 .msg{display:flex;flex-direction:column;gap:4px;max-width:640px;animation:up .18s ease}
 .msg.user{align-self:flex-end;align-items:flex-end}
 .msg.assistant{align-self:flex-start;align-items:flex-start}
@@ -83,22 +93,33 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 .msg.assistant:hover .copy-btn{opacity:1}
 .copy-btn:hover{border-color:var(--b2);color:var(--t2)}
 .mbub{padding:10px 14px;border-radius:var(--r);font-size:13px;line-height:1.65}
+.mbub li{line-height:1.6}
+.mbub ol,.mbub ul{margin:8px 0}
+.mbub strong{color:var(--t);font-weight:500}
 .msg.user .mbub{background:var(--abg);border:1px solid var(--aborder);border-bottom-right-radius:2px}
 .msg.assistant .mbub{background:var(--bg2);border:1px solid var(--b);border-bottom-left-radius:2px}
-
 .srcs{display:flex;flex-wrap:wrap;gap:4px;padding:0 2px}
 .src{font-size:10px;color:var(--a2);background:var(--abg);border:1px solid var(--aborder);padding:3px 7px;border-radius:4px;display:flex;align-items:center;gap:4px}
-.meta{margin-top:6px;padding:0 2px;font-size:10px;color:var(--t3);line-height:1.5}
-.meta-warn{color:#f59e0b;margin-bottom:4px}
-.meta-tag{display:inline-block;margin:2px 4px 0 0;padding:2px 6px;border-radius:4px;background:var(--bg3);border:1px solid var(--b);color:var(--t2)}
 
+/* ── entity/task tags ── */
+.meta{margin-top:6px;padding:0 2px;display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+.meta-label{font-size:10px;color:var(--t3);margin-right:2px}
+.etag{display:inline-flex;align-items:center;gap:4px;font-size:10px;padding:2px 7px;border-radius:4px;border:1px solid var(--b);background:var(--bg3);color:var(--t2)}
+.etag .etype{font-size:9px;opacity:.55;text-transform:uppercase;letter-spacing:.4px}
+.etag.PERSON{border-color:rgba(124,111,247,.2);background:rgba(124,111,247,.07);color:var(--a2)}
+.etag.DATE{border-color:rgba(63,207,142,.2);background:rgba(63,207,142,.07);color:var(--green)}
+.etag.PROJECT{border-color:rgba(245,158,11,.2);background:rgba(245,158,11,.07);color:#fbbf24}
+.meta-warn{font-size:10px;color:#f59e0b;padding:0 2px;margin-top:4px}
+
+/* ── typing ── */
 .typing-wrap{display:flex;flex-direction:column;gap:4px;align-self:flex-start}
 .typing{display:flex;align-items:center;gap:3px;padding:12px 14px;background:var(--bg2);border:1px solid var(--b);border-radius:var(--r);border-bottom-left-radius:2px;width:fit-content}
 .typing span{width:4px;height:4px;border-radius:50%;background:var(--t3);animation:bounce 1.2s infinite}
 .typing span:nth-child(2){animation-delay:.2s}
 .typing span:nth-child(3){animation-delay:.4s}
 
-.inp-area{padding:12px 20px 16px;border-top:1px solid var(--b)}
+/* ── input ── */
+.inp-area{padding:12px 20px 16px;border-top:1px solid var(--b);flex-shrink:0}
 .inp-wrap{display:flex;align-items:flex-end;gap:8px;background:var(--bg2);border:1px solid var(--b2);border-radius:var(--r);padding:9px 10px;transition:border-color .18s}
 .inp-wrap:focus-within{border-color:var(--aborder)}
 #question{flex:1;background:none;border:none;outline:none;font-size:13px;color:var(--t);resize:none;min-height:20px;max-height:110px;line-height:1.5;font-family:inherit}
@@ -106,30 +127,26 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 #send{width:28px;height:28px;border-radius:6px;background:var(--a);border:none;cursor:pointer;display:grid;place-items:center;flex-shrink:0;transition:all .12s}
 #send:hover{background:var(--a2);transform:scale(1.04)}
 #send:disabled{background:var(--bg3);cursor:not-allowed;transform:none}
-
 .toast{position:fixed;bottom:16px;right:16px;background:var(--bg3);border:1px solid var(--b2);border-radius:var(--r);padding:8px 13px;font-size:12px;color:var(--t2);transform:translateY(40px);opacity:0;transition:all .2s;z-index:99}
 .toast.show{transform:translateY(0);opacity:1}
 .toast.ok{border-color:rgba(63,207,142,.3);color:var(--green)}
 .toast.err{border-color:rgba(239,68,68,.3);color:#f87171}
-
 @keyframes up{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
 @keyframes bounce{0%,60%,100%{transform:translateY(0)}30%{transform:translateY(-4px)}}
 </style>
 </head>
 <body>
-
-<aside class="sidebar">
+<aside class="sidebar" id="sidebar">
+  <div class="resize-handle" id="resize-handle"></div>
   <div class="logo">
     <div class="logo-icon">
       <i class="ti ti-file-text" style="font-size:14px;color:var(--a)" aria-hidden="true"></i>
     </div>
     <div>
       <div class="logo-name">Lumon</div>
-      <div class="logo-tag">private · local · yours</div>
     </div>
   </div>
-
   <div class="s-sec">
     <div class="s-lbl">Upload</div>
     <label class="drop" id="drop">
@@ -139,14 +156,12 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
       <span>PDF · DOCX · TXT · MD · CSV</span>
     </label>
   </div>
-
   <div class="s-sec" style="flex:1;overflow:hidden;display:flex;flex-direction:column;border-bottom:none;padding-bottom:0">
     <div class="s-lbl">Files</div>
     <div class="files" id="files-list">
       <div class="no-files">No files yet.<br>Upload to get started.</div>
     </div>
   </div>
-
   <div class="sbar">
     <div class="sdot" id="sdot"></div>
     <span class="stxt" id="stxt">Connecting…</span>
@@ -161,25 +176,27 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
     </div>
     <button class="clear" onclick="clearChat()">Clear</button>
   </div>
-
   <div class="msgs" id="msgs">
     <div class="welcome" id="welcome">
       <div class="welcome-icon">
         <i class="ti ti-search" style="font-size:18px;color:var(--a)" aria-hidden="true"></i>
       </div>
       <h2>What do you want to know?</h2>
-      <p>Ask anything about your documents. I'll find the answer and show the source.</p>
-      <div class="chips">
-        <button class="chip" onclick="chip(this)">What topics are covered?</button>
-        <button class="chip" onclick="chip(this)">What action items are in my docs?</button>
-        <button class="chip" onclick="chip(this)">Who is mentioned in my files?</button>
-      </div>
+      <p>Ask anything about your documents.</p>
+
     </div>
   </div>
-
   <div class="inp-area">
+    <div id="file-picker" style="display:none;padding:0 0 8px">
+      <select id="file-select" onchange="injectFile(this)" style="width:100%;background:var(--bg3);border:1px solid var(--b2);border-radius:6px;padding:6px 8px;font-size:12px;color:var(--t2);outline:none">
+        <option value="">— pick a file to summarise —</option>
+      </select>
+    </div>
     <div class="inp-wrap">
       <textarea id="question" placeholder="Ask anything about your files…" rows="1"></textarea>
+      <button id="file-btn" title="Summarise a file" onclick="toggleFilePicker()" style="width:28px;height:28px;border-radius:6px;background:var(--bg3);border:1px solid var(--b);cursor:pointer;display:grid;place-items:center;flex-shrink:0">
+        <i class="ti ti-file-search" style="font-size:14px;color:var(--t2)" aria-hidden="true"></i>
+      </button>
       <button id="send" onclick="send()" disabled>
         <i class="ti ti-arrow-up" style="font-size:14px;color:#fff" aria-hidden="true"></i>
       </button>
@@ -190,258 +207,323 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 <div class="toast" id="toast"></div>
 
 <script>
-const API=window.location.origin; /*GETS THE BASE URL*/
-let busy=false;
-const queryHistory=[];
-let historyIndex=-1;
-let draftBeforeHistory='';
-const MAX_HISTORY=50;
+const API = window.location.origin;
+let busy = false;
+const queryHistory = [];
+let historyIndex = -1;
+let draftBeforeHistory = '';
+const MAX_HISTORY = 50;
 
-const $=id=>document.getElementById(id);
-const msgs=$('msgs'),welcome=$('welcome'),qEl=$('question');
-const sendBtn=$('send'),dot=$('sdot'),stxt=$('stxt');
+/* file state tracking: name → 'indexing' | 'ready' | 'error' */
+const fileStates = {};
 
-function formatSyncTime(iso){
-  if(!iso)return '';
-  try{
-    const d=new Date(iso);
-    return d.toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
-  }catch{return iso}
+const $ = id => document.getElementById(id);
+const msgs = $('msgs'), welcome = $('welcome'), qEl = $('question');
+const sendBtn = $('send'), dot = $('sdot'), stxt = $('stxt');
+
+/* ── sidebar resize ── */
+(function initResize() {
+  const sidebar = $('sidebar');
+  const handle = $('resize-handle');
+  let dragging = false, startX = 0, startW = 0;
+  handle.addEventListener('mousedown', e => {
+    dragging = true; startX = e.clientX;
+    startW = sidebar.offsetWidth;
+    handle.classList.add('dragging');
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+  });
+  document.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    const w = Math.min(380, Math.max(180, startW + e.clientX - startX));
+    sidebar.style.width = w + 'px';
+    document.documentElement.style.setProperty('--sidebar-w', w + 'px');
+  });
+  document.addEventListener('mouseup', () => {
+    if (!dragging) return;
+    dragging = false;
+    handle.classList.remove('dragging');
+    document.body.style.userSelect = '';
+    document.body.style.cursor = '';
+  });
+})();
+
+/* ── file icon by extension ── */
+function fileIconClass(name) {
+  const ext = name.split('.').pop().toLowerCase();
+  if (ext === 'pdf') return 'pdf';
+  if (['docx','doc'].includes(ext)) return 'docx';
+  if (['txt','md'].includes(ext)) return 'txt';
+  if (ext === 'csv') return 'csv';
+  return 'default';
+}
+function fileIconGlyph(name) {
+  const ext = name.split('.').pop().toLowerCase();
+  if (ext === 'pdf') return 'ti-file-type-pdf';
+  if (['docx','doc'].includes(ext)) return 'ti-file-type-docx';
+  if (ext === 'csv') return 'ti-file-type-csv';
+  if (ext === 'md') return 'ti-markdown';
+  return 'ti-file';
 }
 
-function applyHealthStatus(body){
-  if(body?.last_sync_at){
-    stxt.title=`Last sync: ${formatSyncTime(body.last_sync_at)}`;
-  }else{
-    stxt.removeAttribute('title');
-  }
-  if(body?.status==='indexing'){
-    dot.className='sdot indexing';
-    stxt.textContent='Indexing…';
-    sendBtn.disabled=false;
+/* ── status label ── */
+function statusHtml(name, size_kb) {
+  const s = fileStates[name] || 'ready';
+  if (s === 'indexing') return `<span class="fstatus indexing"><i class="ti ti-refresh" aria-hidden="true"></i>Indexing…</span>`;
+  if (s === 'error')    return `<span class="fstatus error"><i class="ti ti-alert-circle" aria-hidden="true"></i>Failed</span>`;
+  return `<span class="fstatus pending" style="opacity:.5">${size_kb}kb</span>`;
+}
+
+/* ── render file list ── */
+function renderFiles(files) {
+  const list = $('files-list');
+  if (!files.length) {
+    list.innerHTML = '<div class="no-files">No files yet.<br>Upload to get started.</div>';
     return;
   }
-  if(body?.status==='ready'){
-    dot.className='sdot on';
-    stxt.textContent='Connected';
-    sendBtn.disabled=false;
-    return;
-  }
-  if(body?.status==='degraded'){
-    dot.className='sdot loading';
-    stxt.textContent='Degraded';
-    sendBtn.disabled=false;
-    return;
-  }
-  dot.className='sdot';
-  stxt.textContent='Offline';
-  sendBtn.disabled=true;
+  list.innerHTML = files.map(f => `
+    <div class="fitem" title="${f.name}">
+      <div class="ficon ${fileIconClass(f.name)}">
+        <i class="ti ${fileIconGlyph(f.name)}" aria-hidden="true"></i>
+      </div>
+      <div class="fmeta">
+        <span class="fname">${f.name}</span>
+        ${statusHtml(f.name, f.size_kb)}
+      </div>
+    </div>`).join('');
 }
 
-async function health(){
-  try{
-    const r=await fetch(`${API}/health`);
-    const body=await r.json();
-    applyHealthStatus(body); //sets the dot color to green/yellow/gray
-    if(body?.status==='ready'||body?.status==='indexing'||body?.status==='degraded')loadFiles(); //load the indexed files
-    if(body?.status!=='ready'&&body?.status!=='indexing'&&body?.status!=='degraded')setTimeout(health,3000);
-  }catch{ //server offline show gray dot
-    dot.className='sdot';
-    stxt.textContent='Offline';
-    stxt.removeAttribute('title');
-    sendBtn.disabled=true;
-    setTimeout(health,3000);
-  }
+/* ── health ── */
+function formatSyncTime(iso) {
+  if (!iso) return '';
+  try { return new Date(iso).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}); }
+  catch { return iso; }
 }
-
-async function loadFiles(){
-  try{
-    const {files=[]}=await(await fetch(`${API}/files`)).json();
-    $('doc-count').textContent=files.length?`${files.length} document${files.length>1?'s':''} indexed`:'No documents indexed';
-    $('files-list').innerHTML=files.length
-      ?files.map(f=>`<div class="fitem"><div class="fdot"></div><span class="fname" title="${f.name}">${f.name}</span><span class="fsize">${f.size_kb}kb</span></div>`).join('')
-      :'<div class="no-files">No files yet.<br>Upload to get started.</div>';
-  }catch{}
+function applyHealthStatus(body) {
+  if (body?.last_sync_at) stxt.title = `Last sync: ${formatSyncTime(body.last_sync_at)}`;
+  else stxt.removeAttribute('title');
+  const s = body?.status;
+  if (s === 'indexing')  { dot.className='sdot indexing'; stxt.textContent='Indexing…'; sendBtn.disabled=false; return; }
+  if (s === 'ready')     { dot.className='sdot on';       stxt.textContent='Connected'; sendBtn.disabled=false; return; }
+  if (s === 'degraded')  { dot.className='sdot loading';  stxt.textContent='Degraded';  sendBtn.disabled=false; return; }
+  dot.className='sdot'; stxt.textContent='Offline'; sendBtn.disabled=true;
 }
-
-async function send(){
-  const q=qEl.value.trim();
-  if(!q||busy)return;
-  pushQueryHistory(q);
-  hideWelcome();addMsg('user',q);
-  qEl.value='';resize();resetQueryHistoryNav();
-  const t=addTyping();
-  busy=true;sendBtn.disabled=true;
-  dot.className='sdot loading';stxt.textContent='Thinking…';
-  const askUrl=`${API}/ask`;
-  try{
-    const {answer,sources,metadata={},llm_error}=await(await fetch(askUrl,{
-      method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({question:q})
-    })).json();
-    t.remove();addMsg('assistant',answer,sources,metadata,llm_error);
-  }catch{
-    t.remove();addMsg('assistant','Could not reach the server.');
-  }finally{
-    busy=false;
-    health();
+async function health() {
+  try {
+    const r = await fetch(`${API}/health`);
+    const body = await r.json();
+    applyHealthStatus(body);
+    if (['ready','indexing','degraded'].includes(body?.status)) loadFiles();
+    if (!['ready','indexing','degraded'].includes(body?.status)) setTimeout(health, 3000);
+  } catch {
+    dot.className='sdot'; stxt.textContent='Offline'; stxt.removeAttribute('title');
+    sendBtn.disabled=true; setTimeout(health, 3000);
   }
 }
+let indexedFiles = [];
 
-function pushQueryHistory(q){
-  if(queryHistory.length&&queryHistory[queryHistory.length-1]===q)return;
-  queryHistory.push(q);
-  if(queryHistory.length>MAX_HISTORY)queryHistory.shift();
+async function loadFiles() {
+  try {
+    const {files=[]} = await (await fetch(`${API}/files`)).json();
+    indexedFiles = files;
+    $('doc-count').textContent = files.length
+      ? `${files.length} document${files.length>1?'s':''} indexed`
+      : 'No documents indexed';
+    renderFiles(files);
+    // keep dropdown in sync
+    const sel = $('file-select');
+    const prev = sel.value;
+    sel.innerHTML = '<option value="">— pick a file to summarise —</option>'
+      + files.map(f => `<option value="${f.name}">${f.name}</option>`).join('');
+    if (prev) sel.value = prev;
+  } catch {}
 }
 
-function resetQueryHistoryNav(){
-  historyIndex=-1;
-  draftBeforeHistory='';
+function toggleFilePicker() {
+  const p = $('file-picker');
+  p.style.display = p.style.display === 'none' ? 'block' : 'none';
 }
 
-function navigateQueryHistory(direction){
-  if(!queryHistory.length)return false;
-  const atStart=qEl.selectionStart===0&&qEl.selectionEnd===0;
-  const atEnd=qEl.selectionStart===qEl.value.length&&qEl.selectionEnd===qEl.value.length;
-  if(direction<0&&!atStart)return false;
-  if(direction>0&&!atEnd)return false;
-
-  if(historyIndex===-1&&direction<0)draftBeforeHistory=qEl.value;
-
-  if(direction<0){
-    const nextIndex=historyIndex+1;
-    if(nextIndex>=queryHistory.length)return false;
-    historyIndex=nextIndex;
-    qEl.value=queryHistory[queryHistory.length-1-historyIndex];
-  }else{
-    if(historyIndex<0)return false;
-    historyIndex-=1;
-    qEl.value=historyIndex<0?draftBeforeHistory:queryHistory[queryHistory.length-1-historyIndex];
-  }
+function injectFile(sel) {
+  if (!sel.value) return;
+  qEl.value = `Summarise ${sel.value}`;
+  $('file-picker').style.display = 'none';
+  sel.value = '';
+  qEl.focus();
   resize();
-  qEl.setSelectionRange(qEl.value.length,qEl.value.length);
-  return true;
 }
 
-async function copyMessage(btn){
-  const text=btn.closest('.msg')?.dataset.plainText;
-  if(!text)return;
-  try{
-    await navigator.clipboard.writeText(text);
-    toast('Copied','ok');
-  }catch{
-    toast('Copy failed','err');
+/* ── upload ── */
+async function upload(files) {
+  for (const f of files) {
+    fileStates[f.name] = 'indexing';
+    toast(`Uploading ${f.name}…`);
+    const fd = new FormData(); fd.append('file', f);
+    try {
+      const d = await (await fetch(`${API}/upload`, {method:'POST',body:fd})).json();
+      fileStates[f.name] = 'ready';
+      toast(d.message, 'ok');
+    } catch {
+      fileStates[f.name] = 'error';
+      toast(`Failed: ${f.name}`, 'err');
+    }
+    loadFiles();
   }
+  $('fi').value = '';
 }
-function md(t){
-  t = t
-    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
-    .replace(/\*\*(.*?)\*\*/g,'<strong>$1</strong>')
-    .replace(/\*(.*?)\*/g,'<em>$1</em>');
 
-  // numbered lists
-  t = t.replace(/((?:^\d+\. .+\n?)+)/gm, block =>
+/* ── markdown renderer ── */
+function md(t) {
+  t = t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+       .replace(/\*\*(.*?)\*\*/g,'<strong>$1</strong>')
+       .replace(/\*(.*?)\*/g,'<em>$1</em>');
+  t = t.replace(/((?:^\d+\. .+\n?)+)/gm, b =>
     '<ol style="padding-left:18px;margin:6px 0;display:flex;flex-direction:column;gap:4px">'
-    + block.replace(/^\d+\. (.+)/gm,'<li>$1</li>')
-    + '</ol>'
-  );
-
-  // bullet lists
-  t = t.replace(/((?:^- .+\n?)+)/gm, block =>
+    + b.replace(/^\d+\. (.+)/gm,'<li>$1</li>') + '</ol>');
+  t = t.replace(/((?:^\* .+\n?|^- .+\n?)+)/gm, b =>
     '<ul style="padding-left:16px;margin:6px 0;display:flex;flex-direction:column;gap:4px">'
-    + block.replace(/^- (.+)/gm,'<li>$1</li>')
-    + '</ul>'
-  );
-
-  return t
-    .replace(/\n\n/g,'<br><br>')
-    .replace(/\n/g,'<br>');
+    + b.replace(/^[\*\-] (.+)/gm,'<li>$1</li>') + '</ul>');
+  return t.replace(/\n\n/g,'<br><br>').replace(/\n/g,'<br>');
 }
 
-function metaHtml(metadata){
-  if(!metadata)return '';
-  const parts=[];
-  if(metadata.warnings?.length){
-    parts.push(`<div class="meta-warn">${metadata.warnings.slice(0,3).join(' · ')}</div>`);
-  }
-  if(metadata.entities?.length){
-    const tags=metadata.entities.slice(0,8).map(e=>`<span class="meta-tag">${e.name} <span style="opacity:.6">${e.type}</span></span>`);
-    parts.push(`<div class="meta">Entities: ${tags.join('')}</div>`);
-  }
-  if(metadata.tasks?.length){
-    const tags=metadata.tasks.slice(0,5).map(t=>`<span class="meta-tag">${t.description.slice(0,40)}${t.description.length>40?'…':''}</span>`);
-    parts.push(`<div class="meta">Tasks: ${tags.join('')}</div>`);
+/* ── entity/task metadata ── */
+const NOISE_WORDS = new Set(['the','a','in','on','at','and','or','is','it','of','to','for','an']);
+function isNoisyEntity(name) {
+  const w = name.toLowerCase().trim();
+  return w.length < 3 || NOISE_WORDS.has(w) || /^[a-z]/.test(name);
+}
+function metaHtml(metadata) {
+  if (!metadata) return '';
+  const parts = [];
+  if (metadata.warnings?.length)
+    parts.push(`<div class="meta-warn">${metadata.warnings.slice(0,2).join(' · ')}</div>`);
+  if (metadata.tasks?.length) {
+    const tags = metadata.tasks.slice(0,4).map(t =>
+      `<span class="etag">${(t.description||'').slice(0,36)}${t.description?.length>36?'…':''}</span>`);
+    parts.push(`<div class="meta"><span class="meta-label">Tasks</span>${tags.join('')}</div>`);
   }
   return parts.join('');
 }
 
-function addMsg(role,text,sources,metadata,llmError){
-  const time=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
-  const label=role==='user'?'You':'Lumon';
-  const el=document.createElement('div');
-  el.className=`msg ${role}`;
-  if(role==='assistant')el.dataset.plainText=text;
-  const copyBtn=role==='assistant'
-    ?`<button type="button" class="copy-btn" onclick="copyMessage(this)" aria-label="Copy message"><i class="ti ti-copy" style="font-size:12px" aria-hidden="true"></i></button>`
-    :'';
-  el.innerHTML=`
+/* ── messages ── */
+function addMsg(role, text, sources, metadata, llmError) {
+  const time = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+  const el = document.createElement('div');
+  el.className = `msg ${role}`;
+  if (role === 'assistant') el.dataset.plainText = text;
+  const copyBtn = role === 'assistant'
+    ? `<button type="button" class="copy-btn" onclick="copyMessage(this)" aria-label="Copy message"><i class="ti ti-copy" style="font-size:12px" aria-hidden="true"></i></button>`
+    : '';
+  el.innerHTML = `
     <div class="mlbl-row">
-      <span class="mlbl">${label}</span>
+      <span class="mlbl">${role==='user'?'You':'Lumon'}</span>
       <span class="mtime">${time}</span>
       ${copyBtn}
     </div>
     <div class="mbub">${md(text)}</div>
-    ${sources?.length?`<div class="srcs">${sources.map(s=>`<div class="src"><i class="ti ti-file" style="font-size:11px" aria-hidden="true"></i>${s.file}${s.page?` · p.${s.page}`:''}</div>`).join('')}</div>`:''}
-    ${llmError?`<div class="meta-warn">Model issue (${llmError})</div>`:''}
-    ${role==='assistant'?metaHtml(metadata):''}`;
-  msgs.appendChild(el);msgs.scrollTop=msgs.scrollHeight;
+    ${sources?.length ? `<div class="srcs">${sources.map(s=>`<div class="src"><i class="ti ti-file" style="font-size:11px" aria-hidden="true"></i>${s.file}${s.page?` · p.${s.page}`:''}</div>`).join('')}</div>` : ''}
+    ${llmError ? `<div class="meta-warn" style="margin-top:4px;font-size:10px;padding:0 2px">Model issue (${llmError})</div>` : ''}
+    ${role==='assistant' ? metaHtml(metadata) : ''}`;
+  msgs.appendChild(el);
+  msgs.scrollTop = msgs.scrollHeight;
 }
-
-function addTyping(){
-  const el=document.createElement('div');
-  el.className='typing-wrap';
-  el.innerHTML='<div class="mlbl">Lumon</div><div class="typing"><span></span><span></span><span></span></div>';
-  msgs.appendChild(el);msgs.scrollTop=msgs.scrollHeight;
+function addTyping() {
+  const el = document.createElement('div');
+  el.className = 'typing-wrap';
+  el.innerHTML = '<div class="mlbl">Lumon</div><div class="typing"><span></span><span></span><span></span></div>';
+  msgs.appendChild(el);
+  msgs.scrollTop = msgs.scrollHeight;
   return el;
 }
 
-function hideWelcome(){welcome.parentNode&&welcome.remove()}
-function clearChat(){msgs.innerHTML='';msgs.appendChild(welcome)}
-function chip(el){const t=el.textContent;qEl.value=t;send()}
-
-const drop=$('drop'),fi=$('fi');
-drop.addEventListener('dragover',e=>{e.preventDefault();drop.classList.add('drag')});
-drop.addEventListener('dragleave',()=>drop.classList.remove('drag'));
-drop.addEventListener('drop',e=>{e.preventDefault();drop.classList.remove('drag');upload(e.dataTransfer.files)});
-fi.addEventListener('change',e=>upload(e.target.files));
-
-async function upload(files){
-  for(const f of files){
-    toast(`Uploading ${f.name}…`);
-    const fd=new FormData();fd.append('file',f);
-    try{
-      const d=await(await fetch(`${API}/upload`,{method:'POST',body:fd})).json();
-      toast(d.message,'ok');loadFiles();
-    }catch{toast(`Failed: ${f.name}`,'err')}
+/* ── send ── */
+async function send() {
+  const q = qEl.value.trim();
+  if (!q || busy) return;
+  pushQueryHistory(q);
+  hideWelcome(); addMsg('user', q);
+  qEl.value = ''; resize(); resetQueryHistoryNav();
+  const t = addTyping();
+  busy = true; sendBtn.disabled = true;
+  dot.className = 'sdot loading'; stxt.textContent = 'Thinking…';
+  try {
+    const res = await fetch(`${API}/ask`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({question:q})
+    });
+    const {answer, sources, metadata={}, llm_error} = await res.json();
+    t.remove();
+    /* guard against empty answer rendering as "None" */
+    addMsg('assistant', answer || 'No answer returned.', sources, metadata, llm_error);
+  } catch {
+    t.remove(); addMsg('assistant', 'Could not reach the server.');
+  } finally {
+    busy = false; health();
   }
-  fi.value='';
 }
 
-function toast(msg,type=''){
-  const t=$('toast');t.textContent=msg;t.className=`toast show ${type}`;
+/* ── history nav ── */
+function pushQueryHistory(q) {
+  if (queryHistory.length && queryHistory[queryHistory.length-1] === q) return;
+  queryHistory.push(q);
+  if (queryHistory.length > MAX_HISTORY) queryHistory.shift();
+}
+function resetQueryHistoryNav() { historyIndex = -1; draftBeforeHistory = ''; }
+function navigateQueryHistory(dir) {
+  if (!queryHistory.length) return false;
+  const atStart = qEl.selectionStart===0 && qEl.selectionEnd===0;
+  const atEnd = qEl.selectionStart===qEl.value.length && qEl.selectionEnd===qEl.value.length;
+  if (dir < 0 && !atStart) return false;
+  if (dir > 0 && !atEnd) return false;
+  if (historyIndex===-1 && dir<0) draftBeforeHistory = qEl.value;
+  if (dir < 0) {
+    const ni = historyIndex + 1;
+    if (ni >= queryHistory.length) return false;
+    historyIndex = ni;
+    qEl.value = queryHistory[queryHistory.length-1-historyIndex];
+  } else {
+    if (historyIndex < 0) return false;
+    historyIndex -= 1;
+    qEl.value = historyIndex < 0 ? draftBeforeHistory : queryHistory[queryHistory.length-1-historyIndex];
+  }
+  resize();
+  qEl.setSelectionRange(qEl.value.length, qEl.value.length);
+  return true;
+}
+
+/* ── utils ── */
+async function copyMessage(btn) {
+  const text = btn.closest('.msg')?.dataset.plainText;
+  if (!text) return;
+  try { await navigator.clipboard.writeText(text); toast('Copied','ok'); }
+  catch { toast('Copy failed','err'); }
+}
+function toast(msg, type='') {
+  const t = $('toast'); t.textContent=msg; t.className=`toast show ${type}`;
   setTimeout(()=>t.className='toast',3000);
 }
+function resize() { qEl.style.height='auto'; qEl.style.height=Math.min(qEl.scrollHeight,110)+'px'; }
+function hideWelcome() { welcome.parentNode && welcome.remove(); }
+function clearChat() { msgs.innerHTML=''; msgs.appendChild(welcome); }
+function chip(el) { qEl.value=el.textContent; send(); }
 
-function resize(){qEl.style.height='auto';qEl.style.height=Math.min(qEl.scrollHeight,110)+'px'}
-qEl.addEventListener('input',resize);
-qEl.addEventListener('keydown',e=>{
-  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();return}
-  if(e.key==='ArrowUp'&&navigateQueryHistory(-1))e.preventDefault();
-  if(e.key==='ArrowDown'&&navigateQueryHistory(1))e.preventDefault();
+/* ── drag & drop ── */
+const drop = $('drop'), fi = $('fi');
+drop.addEventListener('dragover', e=>{e.preventDefault();drop.classList.add('drag')});
+drop.addEventListener('dragleave', ()=>drop.classList.remove('drag'));
+drop.addEventListener('drop', e=>{e.preventDefault();drop.classList.remove('drag');upload(e.dataTransfer.files)});
+fi.addEventListener('change', e=>upload(e.target.files));
+
+/* ── input keys ── */
+qEl.addEventListener('input', resize);
+qEl.addEventListener('keydown', e=>{
+  if (e.key==='Enter'&&!e.shiftKey) {e.preventDefault();send();return}
+  if (e.key==='ArrowUp'&&navigateQueryHistory(-1)) e.preventDefault();
+  if (e.key==='ArrowDown'&&navigateQueryHistory(1)) e.preventDefault();
 });
 
 health();
-setInterval(loadFiles,30000);
+setInterval(loadFiles, 30000);
 </script>
 </body>
 </html>

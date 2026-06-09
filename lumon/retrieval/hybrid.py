@@ -182,6 +182,7 @@ class HybridRetriever:
         index,
         query: str,
         top_k: int | None = None,
+        source_filter: str | None = None,
     ) -> tuple[list[Hit], float, float, int]:
         limit = top_k if top_k is not None else settings.rerank_top_k
         t0 = time.perf_counter()
@@ -195,6 +196,11 @@ class HybridRetriever:
             return [], 0.0, 0.0, 0
 
         merged = self._attach_metadata(index, merged)
+        if source_filter:
+            filtered = [h for h in merged if h.source and source_filter.lower() in h.source.lower()]
+            if filtered:
+                merged = filtered
+
         rrf_top = merged[0] if merged else None
 
         dict_hits = [h.to_pipeline_dict() for h in merged]
@@ -218,25 +224,25 @@ class HybridRetriever:
         return hits, retrieve_ms, rerank_ms, reranked_n
 
     def _vector_hits(self, index, query: str) -> list[Hit]:
-        nodes = index.as_retriever(
-            similarity_top_k=settings.vector_top_k,
-        ).retrieve(query)
-        hits: list[Hit] = []
-        for i, n in enumerate(nodes):
-            text = (n.get_content() or "").strip()
-            if text:
-                hits.append(Hit(
-                    id=text_id(text),
-                    text=text,
-                    parent_id=n.metadata.get("parent_id"),
-                    source=n.metadata.get("source"),
-                    metadata={
-                        "rank": i + 1,
-                        "page": n.metadata.get("page"),
-                        "node": n,
-                    },
-                ))
-        return hits
+                    nodes = index.as_retriever(
+                        similarity_top_k=settings.vector_top_k,
+                    ).retrieve(query)
+                    hits: list[Hit] = []
+                    for i, n in enumerate(nodes):
+                        text = (n.get_content() or "").strip()
+                        if text:
+                            hits.append(Hit(
+                                id=text_id(text),
+                                text=text,
+                                parent_id=n.metadata.get("parent_id"),
+                                source=n.metadata.get("source"),
+                                metadata={
+                                    "rank": i + 1,
+                                    "page": n.metadata.get("page"),
+                                    "node": n,
+                                },
+                            ))
+                    return hits
 
     def _bm25_hits(self, query: str) -> list[Hit]:
         if not self._bm25 or not self._corpus:
@@ -244,16 +250,12 @@ class HybridRetriever:
         query_tokens = tokenize(query)
         if not query_tokens:
             return []
-
-        top_docs = self._bm25.get_top_n(
-            query_tokens, self._tokenized_corpus, n=settings.bm25_top_n,
-        )
+        scores = self._bm25.get_scores(query_tokens)
+        top_indices = sorted(
+            range(len(scores)), key=lambda i: scores[i], reverse=True
+        )[:settings.bm25_top_n]
         hits: list[Hit] = []
-        for rank, doc_tokens in enumerate(top_docs, 1):
-            try:
-                idx = self._tokenized_corpus.index(doc_tokens)
-            except ValueError:
-                continue
+        for rank, idx in enumerate(top_indices, 1):
             text = self._corpus[idx].strip()
             if text:
                 hits.append(Hit(

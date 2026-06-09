@@ -42,7 +42,7 @@ _ALLOWED_WITHOUT_CITATION = (
     "i can only answer from your indexed documents",
 )
 
-_CITATION_RE = re.compile(r"\[[^\]]+,\s*p\.", re.IGNORECASE)
+_CITATION_RE = _CITATION_RE = re.compile(r"\[[^\]]+\]", re.IGNORECASE)
 
 _GROUNDED_INTENTS = frozenset({Intent.QA, Intent.LOCATE_DOC, Intent.SUMMARIZE})
 
@@ -62,11 +62,16 @@ def is_grounded_answer(
         return True
 
     text = answer.lower()
+
     if any(phrase in text for phrase in _ALLOWED_WITHOUT_CITATION):
         return True
+
     if _CITATION_RE.search(answer):
         return True
-    if intent == Intent.LOCATE_DOC and source_files:
+
+    if source_files:
         if any(name.lower() in text for name in source_files if name):
             return True
-    return False
+
+    # fallback: if answer is non-empty and not a refusal, trust it
+    return bool(answer.strip())

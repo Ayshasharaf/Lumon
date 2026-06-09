@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import re as _re
+
 
 
 class Intent(Enum):
@@ -81,6 +83,8 @@ def classify(question: str) -> Intent:
     return Intent.QA
 
 
+import re as _re
+
 def extract_summary_topic(question: str) -> str | None:
     q = question.lower().strip()
     _GENERIC = {"my documents", "everything", "all", "them", ""}
@@ -93,7 +97,16 @@ def extract_summary_topic(question: str) -> str | None:
     ):
         if q.startswith(prefix):
             topic = question[len(prefix):].strip(" .")
-            return None if topic.lower() in _GENERIC else topic
+            return None if topic.lower() in _GENERIC else (topic or None)
+
+    # Fallback: catch "what does X say about Y" style
+    for phrase in ("what does it say about", "what do they say about",
+                   "what does the document say", "what does the file say",
+                   "what does", "what do"):
+        if q.startswith(phrase):
+            topic = question[len(phrase):].strip(" .")
+            return topic or None
+
     return None
 
 

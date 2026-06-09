@@ -38,6 +38,8 @@ class ConversationMemory:
         self._last_topic: str = ""
 
     def expand_query(self, question: str) -> str:
+        if any(question.lower().endswith(ext) for ext in ('.docx','.pdf','.txt','.md','.csv')):
+            return question
         if self._last_topic and _is_vague(question):
             return f"{question} {self._last_topic}"
         return question

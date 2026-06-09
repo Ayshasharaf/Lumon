@@ -79,7 +79,7 @@ def get_retriever() -> HybridRetriever | None:
 def _should_extract(plan: RoutePlan, force_enrich: bool) -> bool:
     if force_enrich:
         return True
-    return plan.intent in (Intent.TASKS, Intent.ENTITIES)
+    return plan.intent in (Intent.TASKS, Intent.ENTITIES, Intent.QA, Intent.SUMMARIZE, Intent.LOCATE_DOC)
 
 
 def _retrieve_and_enrich(
@@ -89,9 +89,10 @@ def _retrieve_and_enrich(
     *,
     force_enrich: bool = False,
     top_k: int | None = None,
+    source_filter: str | None = None,
 ) -> tuple[EnrichmentResult, float, float, int, int]:
     hits, retrieve_ms, rerank_ms, reranked_n = _retriever.retrieve(
-        index, query, top_k=top_k,
+        index, query, top_k=top_k, source_filter=source_filter,
     )
     rerank_input_n = _retriever.last_rerank_input_n
     enriched = enrich_with_metadata(
@@ -136,10 +137,25 @@ def _answer(
     plan: RoutePlan,
     *,
     force_enrich: bool = False,
+    source_filter: str | None = None,
 ) -> AskResult:
     enriched, retrieve_ms, rerank_ms, reranked_n, rerank_input_n = _retrieve_and_enrich(
-        index, query, plan, force_enrich=force_enrich,
+    index, query, plan, force_enrich=force_enrich, source_filter=source_filter,
     )
+
+    # filter hits to specific file if requested
+    if source_filter and enriched.hits:
+        filtered = [h for h in enriched.hits if h.source and source_filter.lower() in h.source.lower()]
+        if filtered:
+            from lumon.pipeline.enrich import EnrichmentResult
+            enriched = EnrichmentResult(
+                hits=filtered,
+                entities=enriched.entities,
+                tasks=enriched.tasks,
+                warnings=enriched.warnings,
+                enrichment_skipped=enriched.enrichment_skipped,
+            )
+
     if not enriched.hits:
         return _empty_result(retrieve_ms, rerank_ms)
 
@@ -249,8 +265,15 @@ def ask(
                 )
                 return _empty_result(answer=hint)
             return _empty_result(answer=_NO_DOCS)
-        _memory.update(plan.summary_topic or question)
-        return _answer(index, question, plan, force_enrich=force_enrich)
+        _memory.reset()
+        topic_query = plan.summary_topic
+        _memory.update(topic_query)
+        source_filter = topic_query if topic_query.lower().endswith(
+            ('.docx', '.pdf', '.txt', '.md', '.csv')
+        ) else None
+        return _answer(index, topic_query, plan,
+                       force_enrich=force_enrich,
+                       source_filter=source_filter)
 
     if plan.mode == ChatMode.STRUCTURED:
         expanded = _memory.expand_query(question)
