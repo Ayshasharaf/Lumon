@@ -22,7 +22,6 @@ log = structlog.get_logger(__name__)
 
 _models_initialized = False
 
-# Patchable path aliases (tests override these on lumon.ingest.indexer).
 FOLDER = settings.folder
 PERSIST_DIR = settings.persist_dir
 TRACKED_FILE = settings.tracked_file
@@ -30,19 +29,6 @@ PARENTS_FILE = settings.parents_file
 BM25_INDEX_FILE = settings.bm25_index_file
 BM25_CORPUS_FILE = settings.bm25_corpus_file
 LOADER_VERSION = settings.loader_version
-
-
-def refresh_exports() -> None:
-    """Sync module-level path aliases from settings."""
-    global FOLDER, PERSIST_DIR, TRACKED_FILE, PARENTS_FILE
-    global BM25_INDEX_FILE, BM25_CORPUS_FILE, LOADER_VERSION
-    FOLDER = settings.folder
-    PERSIST_DIR = settings.persist_dir
-    TRACKED_FILE = settings.tracked_file
-    PARENTS_FILE = settings.parents_file
-    BM25_INDEX_FILE = settings.bm25_index_file
-    BM25_CORPUS_FILE = settings.bm25_corpus_file
-    LOADER_VERSION = settings.loader_version
 
 
 def init_models() -> None:
@@ -170,3 +156,4 @@ def sync_new_files(index):
         log.info("index_up_to_date")
 
     return index
+    

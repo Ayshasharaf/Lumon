@@ -1,4 +1,6 @@
-"""Document loading and parent–child chunking."""
+"""Document loading and parent-child chunking."""
+from __future__ import annotations
+
 import os
 import uuid
 
@@ -24,6 +26,7 @@ def load_documents_from_paths(paths: list[str]) -> list[Document]:
     pdfs = [p for p in paths if p.lower().endswith(".pdf")]
     docxs = [p for p in paths if p.lower().endswith(".docx")]
     others = [p for p in paths if not p.lower().endswith((".pdf", ".docx"))]
+
     docs: list[Document] = []
     if others:
         docs.extend(SimpleDirectoryReader(input_files=others).load_data())
@@ -33,11 +36,7 @@ def load_documents_from_paths(paths: list[str]) -> list[Document]:
         docs.extend(_load_one_docx(path))
     for doc in docs:
         _ensure_source_page_metadata(doc)
-
     return docs
-   
-     
-
 
 
 def _ensure_source_page_metadata(doc: Document) -> None:
@@ -62,41 +61,39 @@ def _load_one_pdf(path: str) -> list[Document]:
     basename = os.path.basename(path)
     reader = PdfReader(path)
     docs: list[Document] = []
+
     for page_num, page in enumerate(reader.pages, start=1):
         text = (page.extract_text() or "").strip()
         if not text:
             text = f"[No extractable text on page {page_num}: {basename}]"
-        docs.append(
-            Document(
-                text=text,
-                id_=path,
-                metadata={
-                    "file_path": path,
-                    "file_name": basename,
-                    "file_type": "application/pdf",
-                    "source": basename,
-                    "page": page_num,
-                },
-            )
-        )
+        docs.append(Document(
+            text=text,
+            id_=path,
+            metadata={
+                "file_path": path,
+                "file_name": basename,
+                "file_type": "application/pdf",
+                "source": basename,
+                "page": page_num,
+            },
+        ))
+
     if not docs:
-        docs.append(
-            Document(
-                text=f"[No extractable text in PDF: {basename}]",
-                id_=path,
-                metadata={
-                    "file_path": path,
-                    "file_name": basename,
-                    "file_type": "application/pdf",
-                    "source": basename,
-                    "page": 1,
-                },
-            )
-        )
+        docs.append(Document(
+            text=f"[No extractable text in PDF: {basename}]",
+            id_=path,
+            metadata={
+                "file_path": path,
+                "file_name": basename,
+                "file_type": "application/pdf",
+                "source": basename,
+                "page": 1,
+            },
+        ))
     return docs
 
-def _load_one_docx(path: str) -> list[Document]:
 
+def _load_one_docx(path: str) -> list[Document]:
     try:
         from docx import Document as DocxDocument
     except ImportError as e:
@@ -105,27 +102,25 @@ def _load_one_docx(path: str) -> list[Document]:
     basename = os.path.basename(path)
     doc = DocxDocument(path)
     full_text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
-    
+
     if not full_text.strip():
         full_text = f"[No extractable text in docx: {basename}]"
-    
-    return [
-        Document(
-            text=full_text,
-            id_=path,
-            metadata={
-                "file_path": path,
-                "file_name": basename,
-                "file_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                "source": basename,
-                "page": None,
-            },
-        )
-    ]
+
+    return [Document(
+        text=full_text,
+        id_=path,
+        metadata={
+            "file_path": path,
+            "file_name": basename,
+            "file_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "source": basename,
+            "page": None,
+        },
+    )]
 
 
 def documents_to_nodes(documents) -> tuple[list[TextNode], dict[str, dict]]:
-    """Children go into the vector index; parents go into parents.json."""
+    """Split documents into parent chunks and child nodes for hybrid retrieval."""
     parents: dict[str, dict] = {}
     children: list[TextNode] = []
 
@@ -159,3 +154,4 @@ def documents_to_nodes(documents) -> tuple[list[TextNode], dict[str, dict]]:
                 children.append(node)
 
     return children, parents
+    

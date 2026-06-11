@@ -1,4 +1,6 @@
 """Conversational state — topic tracking and chat history buffer."""
+from __future__ import annotations
+
 from llama_index.core.llms import ChatMessage, MessageRole
 from llama_index.core.memory import ChatMemoryBuffer
 
@@ -33,12 +35,11 @@ def _is_vague(question: str) -> bool:
 
 class ConversationMemory:
     def __init__(self) -> None:
-        limit = settings.memory_token_limit
-        self._buffer = ChatMemoryBuffer.from_defaults(token_limit=limit)
+        self._buffer = ChatMemoryBuffer.from_defaults(token_limit=settings.memory_token_limit)
         self._last_topic: str = ""
 
     def expand_query(self, question: str) -> str:
-        if any(question.lower().endswith(ext) for ext in ('.docx','.pdf','.txt','.md','.csv')):
+        if any(question.lower().endswith(ext) for ext in (".docx", ".pdf", ".txt", ".md", ".csv")):
             return question
         if self._last_topic and _is_vague(question):
             return f"{question} {self._last_topic}"
@@ -59,6 +60,7 @@ class ConversationMemory:
         return []
 
     def reset(self) -> None:
-        limit = settings.memory_token_limit
-        self._buffer = ChatMemoryBuffer.from_defaults(token_limit=limit)
+        self._buffer = ChatMemoryBuffer.from_defaults(token_limit=settings.memory_token_limit)
         self._last_topic = ""
+
+        

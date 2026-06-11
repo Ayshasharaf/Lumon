@@ -42,9 +42,9 @@ _ALLOWED_WITHOUT_CITATION = (
     "i can only answer from your indexed documents",
 )
 
-_CITATION_RE = _CITATION_RE = re.compile(r"\[[^\]]+\]", re.IGNORECASE)
+_CITATION_RE = re.compile(r"\[[^\]]+\]", re.IGNORECASE)
 
-_GROUNDED_INTENTS = frozenset({Intent.QA, Intent.LOCATE_DOC, Intent.SUMMARIZE})
+_GROUNDED_INTENTS = frozenset({Intent.QA, Intent.SUMMARIZE})
 
 
 def is_prompt_injection(question: str) -> bool:
@@ -73,5 +73,4 @@ def is_grounded_answer(
         if any(name.lower() in text for name in source_files if name):
             return True
 
-    # fallback: if answer is non-empty and not a refusal, trust it
     return bool(answer.strip())

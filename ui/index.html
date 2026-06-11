@@ -213,13 +213,15 @@ const queryHistory = [];
 let historyIndex = -1;
 let draftBeforeHistory = '';
 const MAX_HISTORY = 50;
-
+let targetFile = null; 
 /* file state tracking: name → 'indexing' | 'ready' | 'error' */
 const fileStates = {};
 
 const $ = id => document.getElementById(id);
 const msgs = $('msgs'), welcome = $('welcome'), qEl = $('question');
 const sendBtn = $('send'), dot = $('sdot'), stxt = $('stxt');
+
+
 
 /* ── sidebar resize ── */
 (function initResize() {
@@ -346,6 +348,7 @@ function toggleFilePicker() {
 
 function injectFile(sel) {
   if (!sel.value) return;
+  targetFile = sel.value;                    
   qEl.value = `Summarise ${sel.value}`;
   $('file-picker').style.display = 'none';
   sel.value = '';
@@ -449,7 +452,9 @@ async function send() {
   try {
     const res = await fetch(`${API}/ask`, {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({question:q})
+      body: JSON.stringify({question:q,
+        target_file: targetFile 
+      })
     });
     const {answer, sources, metadata={}, llm_error} = await res.json();
     t.remove();
@@ -458,6 +463,7 @@ async function send() {
   } catch {
     t.remove(); addMsg('assistant', 'Could not reach the server.');
   } finally {
+    targetFile = null; 
     busy = false; health();
   }
 }
@@ -521,6 +527,8 @@ qEl.addEventListener('keydown', e=>{
   if (e.key==='ArrowUp'&&navigateQueryHistory(-1)) e.preventDefault();
   if (e.key==='ArrowDown'&&navigateQueryHistory(1)) e.preventDefault();
 });
+
+/* ── function for extracting the filename── */
 
 health();
 setInterval(loadFiles, 30000);

@@ -16,7 +16,6 @@ from lumon.models.schemas import Hit, text_id
 
 log = structlog.get_logger(__name__)
 
-# Patchable in tests (conftest assigns indexer storage paths).
 BM25_INDEX_FILE = settings.bm25_index_file
 BM25_CORPUS_FILE = settings.bm25_corpus_file
 
@@ -28,8 +27,6 @@ class _DedupResult:
 
 
 class _TextDeduplicator:
-    """Inline text deduplication (formerly deduplication.py)."""
-
     def __init__(self, similarity_threshold: float) -> None:
         self.similarity_threshold = max(0.0, min(1.0, similarity_threshold))
 
@@ -88,9 +85,7 @@ class _TextDeduplicator:
     @staticmethod
     def _merge_hits(hit1: dict, hit2: dict) -> dict:
         merged = hit1.copy()
-        score1 = hit1.get("score", 0.0)
-        score2 = hit2.get("score", 0.0)
-        merged["score"] = max(score1, score2)
+        merged["score"] = max(hit1.get("score", 0.0), hit2.get("score", 0.0))
         return merged
 
 
@@ -146,6 +141,7 @@ class HybridRetriever:
         self._corpus: list[str] = []
         self._tokenized_corpus: list[list[str]] = []
         self._reranker = None
+        self._node_map: dict | None = None
         self.reranker_loaded = False
         self.last_rerank_input_n = 0
         self._load_bm25()
@@ -155,12 +151,11 @@ class HybridRetriever:
         self._bm25 = None
         self._corpus = []
         self._tokenized_corpus = []
-        bm25_path = BM25_INDEX_FILE
-        corpus_path = BM25_CORPUS_FILE
-        if os.path.exists(bm25_path) and os.path.exists(corpus_path):
-            with open(bm25_path, "rb") as f:
+        self._node_map = None
+        if os.path.exists(BM25_INDEX_FILE) and os.path.exists(BM25_CORPUS_FILE):
+            with open(BM25_INDEX_FILE, "rb") as f:
                 self._bm25 = pickle.load(f)
-            with open(corpus_path, "rb") as f:
+            with open(BM25_CORPUS_FILE, "rb") as f:
                 self._corpus = pickle.load(f)
             self._tokenized_corpus = [tokenize(doc) for doc in self._corpus]
 
@@ -176,6 +171,15 @@ class HybridRetriever:
             self._reranker = None
             self.reranker_loaded = False
             log.warning("reranker_load_failed", error=str(exc))
+
+    def _get_node_map(self, index) -> dict:
+        if self._node_map is None:
+            self._node_map = {
+                (n.get_content(metadata_mode="none") or "").strip(): n
+                for n in index.docstore.docs.values()
+                if isinstance(n, TextNode)
+            }
+        return self._node_map
 
     def retrieve(
         self,
@@ -195,54 +199,53 @@ class HybridRetriever:
             self.last_rerank_input_n = 0
             return [], 0.0, 0.0, 0
 
-        merged = self._attach_metadata(index, merged)
+        merged = self._attach_metadata(merged, self._get_node_map(index))
+
         if source_filter:
             filtered = [h for h in merged if h.source and source_filter.lower() in h.source.lower()]
             if filtered:
+                log.info("source_filter_applied", filter=source_filter, after=len(filtered))
                 merged = filtered
+            else:
+                log.warning("source_filter_no_match",
+                            filter=source_filter,
+                            indexed_files=[h.source for h in merged if h.source])
 
         rrf_top = merged[0] if merged else None
-
-        dict_hits = [h.to_pipeline_dict() for h in merged]
-        dedup_result = _deduplicator.deduplicate(dict_hits)
+        dedup_result = _deduplicator.deduplicate([h.to_pipeline_dict() for h in merged])
         deduped = [Hit.from_pipeline_dict(h) for h in dedup_result.unique_hits]
         if dedup_result.merged_count:
             log.info("dedup", dedup_merged_count=dedup_result.merged_count)
 
-        for_rerank = _dedupe_parents_for_rerank(deduped or merged)
-        rerank_input = for_rerank[: settings.rerank_input_cap]
+        rerank_input = _dedupe_parents_for_rerank(deduped or merged)[:settings.rerank_input_cap]
         self.last_rerank_input_n = len(rerank_input)
 
         retrieve_ms = (time.perf_counter() - t0) * 1000.0
         hits, rerank_ms, reranked_n = self._rerank(
-            query,
-            rerank_input,
-            limit,
+            query, rerank_input, limit,
             fallback=rrf_top,
             rerank_input_n=self.last_rerank_input_n,
         )
         return hits, retrieve_ms, rerank_ms, reranked_n
 
     def _vector_hits(self, index, query: str) -> list[Hit]:
-                    nodes = index.as_retriever(
-                        similarity_top_k=settings.vector_top_k,
-                    ).retrieve(query)
-                    hits: list[Hit] = []
-                    for i, n in enumerate(nodes):
-                        text = (n.get_content() or "").strip()
-                        if text:
-                            hits.append(Hit(
-                                id=text_id(text),
-                                text=text,
-                                parent_id=n.metadata.get("parent_id"),
-                                source=n.metadata.get("source"),
-                                metadata={
-                                    "rank": i + 1,
-                                    "page": n.metadata.get("page"),
-                                    "node": n,
-                                },
-                            ))
-                    return hits
+        nodes = index.as_retriever(similarity_top_k=settings.vector_top_k).retrieve(query)
+        hits: list[Hit] = []
+        for i, n in enumerate(nodes):
+            text = (n.get_content() or "").strip()
+            if text:
+                hits.append(Hit(
+                    id=text_id(text),
+                    text=text,
+                    parent_id=n.metadata.get("parent_id"),
+                    source=n.metadata.get("source"),
+                    metadata={
+                        "rank": i + 1,
+                        "page": n.metadata.get("page"),
+                        "node": n,
+                    },
+                ))
+        return hits
 
     def _bm25_hits(self, query: str) -> list[Hit]:
         if not self._bm25 or not self._corpus:
@@ -251,18 +254,12 @@ class HybridRetriever:
         if not query_tokens:
             return []
         scores = self._bm25.get_scores(query_tokens)
-        top_indices = sorted(
-            range(len(scores)), key=lambda i: scores[i], reverse=True
-        )[:settings.bm25_top_n]
+        top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:settings.bm25_top_n]
         hits: list[Hit] = []
         for rank, idx in enumerate(top_indices, 1):
             text = self._corpus[idx].strip()
             if text:
-                hits.append(Hit(
-                    id=text_id(text),
-                    text=text,
-                    metadata={"rank": rank},
-                ))
+                hits.append(Hit(id=text_id(text), text=text, metadata={"rank": rank}))
         return hits
 
     @staticmethod
@@ -272,14 +269,12 @@ class HybridRetriever:
         rrf_k = settings.rrf_k
 
         for hit in vec:
-            rank = hit.metadata.get("rank", 1)
-            scores[hit.id] = scores.get(hit.id, 0) + 1 / (rank + rrf_k)
+            scores[hit.id] = scores.get(hit.id, 0) + 1 / (hit.metadata.get("rank", 1) + rrf_k)
             p = payloads.setdefault(hit.id, hit.model_copy(deep=True))
             p.metadata["_from_vector"] = True
 
         for hit in bm25:
-            rank = hit.metadata.get("rank", 1)
-            scores[hit.id] = scores.get(hit.id, 0) + 1 / (rank + rrf_k)
+            scores[hit.id] = scores.get(hit.id, 0) + 1 / (hit.metadata.get("rank", 1) + rrf_k)
             p = payloads.setdefault(hit.id, hit.model_copy(deep=True))
             p.metadata["_from_bm25"] = True
 
@@ -289,31 +284,23 @@ class HybridRetriever:
         return [
             payloads[k]
             for k in sorted(scores, key=scores.get, reverse=True)  # type: ignore[arg-type]
-        ][: settings.rrf_max]
+        ][:settings.rrf_max]
 
     @staticmethod
-    def _attach_metadata(index, hits: list[Hit]) -> list[Hit]:
-        txt2node = {
-            (n.get_content(metadata_mode="none") or "").strip(): n
-            for n in index.docstore.docs.values()
-            if isinstance(n, TextNode)
-        }
+    def _attach_metadata(hits: list[Hit], node_map: dict) -> list[Hit]:
         out: list[Hit] = []
         for h in hits:
             if h.parent_id:
                 out.append(h)
                 continue
-            node = h.metadata.get("node") or txt2node.get(h.text)
+            node = h.metadata.get("node") or node_map.get(h.text)
             if node:
                 meta = dict(h.metadata)
                 meta["node"] = node
                 out.append(h.model_copy(update={
                     "parent_id": node.metadata.get("parent_id"),
                     "source": node.metadata.get("source"),
-                    "metadata": {
-                        **meta,
-                        "page": node.metadata.get("page"),
-                    },
+                    "metadata": {**meta, "page": node.metadata.get("page")},
                 }))
             else:
                 out.append(h)
@@ -337,22 +324,23 @@ class HybridRetriever:
             return [], 0.0, 0
 
         if self._reranker is None:
-            log.warning("rerank_skipped", reason="reranker_not_loaded", rerank_input_n=rerank_input_n)
+            log.warning("rerank_skipped", reason="reranker_not_loaded")
             return hits[:top_k], 0.0, reranked_n
 
         t0 = time.perf_counter()
         raw = self._reranker.predict([[query, h.text] for h in hits])
         rerank_ms = (time.perf_counter() - t0) * 1000.0
 
-        threshold = settings.rerank_min_score
         scored = sorted(
             [h.model_copy(update={"score": _sigmoid(s)}) for h, s in zip(hits, raw)],
             key=lambda h: h.score,
             reverse=True,
         )[:top_k]
-        kept = [h for h in scored if h.score >= threshold]
+
+        kept = [h for h in scored if h.score >= settings.rerank_min_score]
         if kept:
             return kept, rerank_ms, reranked_n
         if fallback and fallback.id not in {h.id for h in scored}:
             return [fallback.model_copy(update={"score": fallback.score or 0.0})], rerank_ms, reranked_n
         return (scored[:1] if scored else []), rerank_ms, reranked_n
+        

@@ -34,3 +34,6 @@ __all__ = [
     "start_watcher",
     "sync_new_files",
 ]
+#This file doesn't do any actual work. It's purely a convenience layer. When other parts of Lumon say from lumon.ingest import something, Python looks in this file first.
+#All those from lumon.ingest.indexer import ... and from lumon.ingest.sync import ... lines just collect names from the other files and re-export them under one roof. 
+# The __all__ = [...] list at the bottom tells Python "these are the public names, hide everything else."
