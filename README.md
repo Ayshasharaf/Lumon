@@ -154,6 +154,7 @@ docker run -p 8000:8000 -v $(pwd)/my_folder:/app/my_folder lumon
 |-----|----------|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | RAG design, code flow, component map, data stores |
 | [CODEBASE.md](CODEBASE.md) | File-by-file guide for contributors |
+| [LIMITATIONS.md](LIMITATIONS.md) | Current limits, known issues, spelling/model behavior, future work |
 
 ## Local-first stack
 
