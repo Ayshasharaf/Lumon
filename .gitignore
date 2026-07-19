@@ -1,19 +1,18 @@
 storage/
+lumon.db
+lumon.db-shm
+lumon.db-wal
+lumon_settings.json
 my_folder/
 tracked_files.json
 .env
 __pycache__/
 *.pyc
 venv/
+.venv/
+testenv/
 
 # Python
-__pycache__/
-*.pyc
 *.pyo
 *.pyd
 .Python
-
-venv/
-.venv/
-__pycache__/
-*.pyc

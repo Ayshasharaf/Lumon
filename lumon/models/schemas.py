@@ -64,9 +64,33 @@ class Hit(BaseModel):
 
 
 class Source(BaseModel):
-    page: int | None = None
     file: str
+    rel_path: str | None = None
+    page: int | None = None
     parent_id: str | None = None
+    chunk_index: int | None = None
+    chunk_id: str | None = None
+
+
+class DebugHit(BaseModel):
+    id: str
+    source: str | None = None
+    rel_path: str | None = None
+    page: int | None = None
+    score: float = 0.0
+    rrf_score: float | None = None
+    from_vector: bool = False
+    from_bm25: bool = False
+    text_preview: str = ""
+
+
+class RetrievalDebug(BaseModel):
+    hits: list[DebugHit] = Field(default_factory=list)
+    reranked_n: int = 0
+    rerank_input_n: int = 0
+    parent_dedup_dropped: int = 0
+    retrieve_ms: float = 0.0
+    rerank_ms: float = 0.0
 
 
 class AskResponse(BaseModel):
@@ -78,3 +102,5 @@ class AskResponse(BaseModel):
     llm_ms: float = 0.0
     llm_error: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    debug: RetrievalDebug | None = None
+    session_id: str | None = None

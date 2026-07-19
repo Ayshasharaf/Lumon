@@ -1,28 +1,14 @@
-# Lumon (ChatFolder)
+# Lumon
 
-Private, local RAG over your own files. Drop documents into a folder, ask questions in the browser, get answers grounded in your content with source citations.
-
-Runs entirely on your machine: embeddings and reranking locally, LLM via any OpenAI-compatible server (e.g. [LM Studio](https://lmstudio.ai/)).
+Private, local RAG for business documents. Upload files, ask questions, extract tasks — everything runs on your machine. No cloud required.
 
 ## Quick start
 
 ```bash
-# 1. Install dependencies
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-
-# 2. Configure LLM — create .env in the project root (see Configuration below)
-
-# 3. Start LM Studio (or another OpenAI-compatible server) and load a model
-
-# 4. Run the app
-python main.py web
 ```
-
-Open **http://localhost:8000** — upload files in the sidebar, then ask questions in the chat.
-
-Documents live in `./my_folder/` by default. The index is stored under `./storage/`.
-
-## Configuration
 
 Create a `.env` file in the project root:
 
@@ -30,74 +16,124 @@ Create a `.env` file in the project root:
 LLM_MODEL=your-model-id
 LLM_BASE_URL=http://127.0.0.1:1234/v1
 LLM_API_KEY=lm-studio
-
-# Optional
-LLM_CALL_TIMEOUT=90          # seconds to wait for LLM response (default 30)
-LLM_CONTEXT_WINDOW=8192
-LLM_MAX_TOKENS=400
-EMBED_DEVICE=cpu               # cpu | cuda | mps
-LUMON_FOLDER=./my_folder
-LUMON_PERSIST_DIR=./storage
 ```
 
-All settings are centralized in `config/settings.py`.
+Start the server:
 
-## How it works (brief)
-
-```
-Startup
-  main.py → uvicorn → lumon.api.app
-    → load embedding + reranker models
-    → build/load vector index from my_folder/
-    → start file watcher + background index worker
-
-Ask a question
-  UI POST /ask
-    → classify intent (list / QA / summarize / tasks / entities)
-    → retrieve: vector search + BM25 → merge (RRF) → rerank
-    → expand child chunks to parent passages
-    → LLM generates answer with [file, p.N] citations
-    → JSON answer + sources back to UI
-
-File change
-  upload or watcher detects change
-    → IndexWorker queues sync in background
-    → re-chunk, re-embed, rebuild BM25, persist
+```bash
+python main.py web
 ```
 
-For diagrams, retrieval constants, and design rationale, see [ARCHITECTURE.md](ARCHITECTURE.md).  
-For a full file-by-file code walkthrough, see [CODEBASE.md](CODEBASE.md).
+Open **[http://127.0.0.1:8000](http://127.0.0.1:8000)**
+
+Place documents in `my_folder/` or upload them from the **Knowledge Base** page.
+
+## What it does
+
+```
+Upload  → chunk + embed + BM25 index + SQLite metadata
+Ask     → route intent → hybrid search → rerank → LLM answer with citations
+Tasks   → extract action items from retrieved passages (no LLM)
+Chat    → multi-turn sessions persisted in SQLite, streaming responses
+```
+
+Lumon combines **hybrid retrieval** (dense vectors + BM25), **RRF fusion**, **cross-encoder reranking**, and **parent–child chunking** (small chunks for search, larger parents for LLM context). See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design.
 
 ## Project layout
 
 ```
-main.py                 Entry point (web server)
-config/settings.py      Env vars and defaults
+main.py                    Entry point (web server)
+config/
+  settings.py              Environment configuration (single source of truth)
+  settings_store.py        UI-editable settings schema + persistence
 lumon/
-  api/                  FastAPI app, routes (/ask, /files, /health, /upload)
-  chat/                 Intent routing, memory, ask orchestration
-  ingest/               Load files, chunk, index, sync, watcher
-  retrieval/            Hybrid search + rerank
-  pipeline/             Prompt building, LLM call, entity/task enrich
-  models/               Shared schemas (Hit, Source, AskResponse)
-  observability/        Structured logging
-ui/index.html           Web UI (served at /)
-my_folder/              Your documents (created on first run)
-storage/                Vector index, BM25, parent map (generated)
+  api/                     FastAPI app, routes, runtime state
+  chat/                    Intent routing, sessions, guardrails, ask orchestration
+  db/                      SQLite metadata (files, tags, chat history)
+  ingest/                  Load, chunk, index, sync, file watcher
+  retrieval/               Hybrid vector + BM25 search, query normalization
+  pipeline/                Prompt building, LLM, task extraction
+  models/                  Shared Pydantic schemas
+  observability/           Structured logging
+ui/                        Multi-page web UI (no build step)
+my_folder/                 Your documents (gitignored)
+storage/                   Vector index + BM25 + parents.json (gitignored)
+lumon.db                   SQLite metadata (gitignored)
 ```
+
+## Web UI
+
+| Page | Purpose |
+|------|---------|
+| **Chat** | Ask questions, scope by file/collection/tags, streaming answers, session history |
+| **Knowledge Base** | Upload, delete, retry indexing, inspect chunks, manage tags |
+| **Settings** | LLM, embedding, reranker, chunking, and retrieval tuning |
+
+## Configuration
+
+### Environment (`.env`)
+
+```env
+# Required — OpenAI-compatible local LLM (LM Studio, Ollama, etc.)
+LLM_MODEL=llama-3.1-8b-instruct
+LLM_BASE_URL=http://127.0.0.1:1234/v1
+LLM_API_KEY=lm-studio
+
+# Optional paths
+LUMON_FOLDER=./my_folder
+LUMON_PERSIST_DIR=./storage
+LUMON_DB=./lumon.db
+
+# Optional retrieval tuning
+VECTOR_TOP_K=20
+BM25_TOP_N=30
+RERANK_TOP_K=6
+RERANK_MIN_SCORE=0.15
+LUMON_HOST=127.0.0.1
+LUMON_PORT=8000
+
+# Optional OCR for scanned PDFs (requires Tesseract)
+OCR_ENABLED=false
+OCR_LANG=eng
+```
+
+Most settings can also be changed at runtime from the **Settings** page. Values are saved to `lumon_settings.json` (gitignored).
+
+### Supported file types
+
+`.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.pptx`, `.html`
 
 ## API
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `GET` | `/health` | Model/index status, doc count, last sync |
-| `GET` | `/files` | List indexed files |
-| `POST` | `/upload` | Upload a file to `my_folder/` |
-| `POST` | `/ask` | Ask a question (`?enrich=true` forces entity/task extraction) |
+| GET | `/health` | Status, doc count, indexing state |
+| GET | `/files` | List indexed files with metadata |
+| POST | `/upload` | Upload a document |
+| DELETE | `/files/{path}` | Remove a document |
+| POST | `/files/{path}/retry` | Re-queue failed indexing |
+| PATCH | `/files/{path}/tags` | Set file tags |
+| GET | `/files/{path}/chunks` | Inspect parent/child chunks |
+| GET | `/collections` | List document collections |
+| POST | `/ask` | Ask a question |
+| POST | `/ask/stream` | Ask with SSE streaming |
+| GET | `/chat/sessions` | List chat sessions |
+| GET | `/chat/{id}` | Get session messages |
+| DELETE | `/chat/{id}` | Delete a session |
+| GET | `/chat/{id}/export` | Export session (md or json) |
+| GET | `/settings` | Get settings schema + values |
+| PATCH | `/settings` | Update runtime settings |
+| POST | `/settings/reindex` | Full index rebuild |
 
-## Supported file types
+### Example: ask
 
-PDF, DOCX, TXT, MD, CSV, PPTX, HTML (via LlamaIndex loaders in `lumon/ingest/chunking.py`).
+```bash
+curl -X POST http://127.0.0.1:8000/ask \
+  -H "Content-Type: application/json" \
+  -d '{"question": "What are the main deadlines?", "session_id": "demo-1"}'
+```
+
+Query params: `?enrich=true` forces task extraction; `?debug=false` omits retrieval debug hits.
 
 ## Tests
 
@@ -105,10 +141,27 @@ PDF, DOCX, TXT, MD, CSV, PPTX, HTML (via LlamaIndex loaders in `lumon/ingest/chu
 pytest tests/
 ```
 
-Golden retrieval eval runs CPU-only against a fixture document (no LLM).
+## Docker
 
-## Requirements
+```bash
+docker build -t lumon .
+docker run -p 8000:8000 -v $(pwd)/my_folder:/app/my_folder lumon
+```
 
-- Python 3.10+
-- Enough RAM for embedding + reranker models (~1–2 GB on CPU)
-- A running OpenAI-compatible LLM server for chat answers
+## Documentation
+
+| Doc | Contents |
+|-----|----------|
+| [ARCHITECTURE.md](ARCHITECTURE.md) | RAG design, code flow, component map, data stores |
+| [CODEBASE.md](CODEBASE.md) | File-by-file guide for contributors |
+
+## Local-first stack
+
+| Layer | Default |
+|-------|---------|
+| Embeddings | `BAAI/bge-base-en-v1.5` (HuggingFace, local) |
+| Reranker | `BAAI/bge-reranker-base` |
+| Sparse search | BM25 + NLTK stemming |
+| Generator | Any OpenAI-compatible chat API |
+| Metadata | SQLite (`lumon.db`) |
+| Vector store | LlamaIndex persist dir (`storage/`) |

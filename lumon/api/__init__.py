@@ -1,3 +1,1 @@
-from lumon.api.app import app
-
-__all__ = ["app"]
+"""FastAPI application."""

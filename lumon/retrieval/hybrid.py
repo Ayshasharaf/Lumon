@@ -12,7 +12,9 @@ import structlog
 from llama_index.core.schema import TextNode
 
 from config.settings import settings
+from lumon.db.metadata import files_for_tags
 from lumon.models.schemas import Hit, text_id
+from lumon.retrieval.query import compact_alnum, literal_match, literal_terms, search_variants
 
 log = structlog.get_logger(__name__)
 
@@ -160,7 +162,12 @@ class HybridRetriever:
             self._tokenized_corpus = [tokenize(doc) for doc in self._corpus]
 
     def reload_bm25(self) -> None:
+        self._node_map = None
         self._load_bm25()
+
+    def invalidate_cache(self) -> None:
+        """Clear cached node map after index changes."""
+        self._node_map = None
 
     def _load_reranker(self) -> None:
         try:
@@ -171,6 +178,9 @@ class HybridRetriever:
             self._reranker = None
             self.reranker_loaded = False
             log.warning("reranker_load_failed", error=str(exc))
+
+    def reload_reranker(self) -> None:
+        self._load_reranker()
 
     def _get_node_map(self, index) -> dict:
         if self._node_map is None:
@@ -187,29 +197,62 @@ class HybridRetriever:
         query: str,
         top_k: int | None = None,
         source_filter: str | None = None,
+        scope_files: list[str] | None = None,
+        scope_collection: str | None = None,
+        scope_tags: list[str] | None = None,
     ) -> tuple[list[Hit], float, float, int]:
         limit = top_k if top_k is not None else settings.rerank_top_k
         t0 = time.perf_counter()
 
-        merged = self._rrf_merge(
-            self._vector_hits(index, query),
-            self._bm25_hits(query),
+        scope_basenames: set[str] = set()
+        scope_relpaths: set[str] = set()
+        if scope_files:
+            for p in scope_files:
+                scope_relpaths.add(p.replace("\\", "/"))
+                scope_basenames.add(os.path.basename(p))
+        if scope_tags:
+            for p in files_for_tags(scope_tags):
+                scope_relpaths.add(p.replace("\\", "/"))
+                scope_basenames.add(os.path.basename(p))
+
+        variants = search_variants(query)
+        vec_hits: list[Hit] = []
+        bm25_hits: list[Hit] = []
+        for i, q in enumerate(variants):
+            for h in self._vector_hits(index, q):
+                h.metadata["variant"] = i
+                vec_hits.append(h)
+            for h in self._bm25_hits(q):
+                h.metadata["variant"] = i
+                bm25_hits.append(h)
+
+        literal_hits = self._literal_hits(
+            query,
+            index,
+            source_filter=source_filter,
+            scope_basenames=scope_basenames,
+            scope_relpaths=scope_relpaths,
+            scope_collection=scope_collection,
         )
+
+        merged = self._rrf_merge(vec_hits, bm25_hits, literal_hits)
         if not merged:
             self.last_rerank_input_n = 0
             return [], 0.0, 0.0, 0
 
         merged = self._attach_metadata(merged, self._get_node_map(index))
 
-        if source_filter:
-            filtered = [h for h in merged if h.source and source_filter.lower() in h.source.lower()]
-            if filtered:
-                log.info("source_filter_applied", filter=source_filter, after=len(filtered))
-                merged = filtered
-            else:
-                log.warning("source_filter_no_match",
-                            filter=source_filter,
-                            indexed_files=[h.source for h in merged if h.source])
+        if source_filter or scope_basenames or scope_relpaths or scope_collection:
+            merged = self._apply_scope(
+                merged,
+                source_filter=source_filter,
+                scope_basenames=scope_basenames,
+                scope_relpaths=scope_relpaths,
+                scope_collection=scope_collection,
+            )
+            if not merged:
+                self.last_rerank_input_n = 0
+                return [], (time.perf_counter() - t0) * 1000.0, 0.0, 0
 
         rrf_top = merged[0] if merged else None
         dedup_result = _deduplicator.deduplicate([h.to_pipeline_dict() for h in merged])
@@ -217,7 +260,16 @@ class HybridRetriever:
         if dedup_result.merged_count:
             log.info("dedup", dedup_merged_count=dedup_result.merged_count)
 
-        rerank_input = _dedupe_parents_for_rerank(deduped or merged)[:settings.rerank_input_cap]
+        pool = deduped or merged
+        pool = sorted(
+            pool,
+            key=lambda h: (
+                0 if h.metadata.get("_literal_strong") else 1,
+                0 if h.metadata.get("_from_literal") else 1,
+                -(h.metadata.get("rrf_score") or 0),
+            ),
+        )
+        rerank_input = _dedupe_parents_for_rerank(pool)[:settings.rerank_input_cap]
         self.last_rerank_input_n = len(rerank_input)
 
         retrieve_ms = (time.perf_counter() - t0) * 1000.0
@@ -227,6 +279,101 @@ class HybridRetriever:
             rerank_input_n=self.last_rerank_input_n,
         )
         return hits, retrieve_ms, rerank_ms, reranked_n
+
+    @staticmethod
+    def _apply_scope(
+        hits: list[Hit],
+        *,
+        source_filter: str | None,
+        scope_basenames: set[str],
+        scope_relpaths: set[str],
+        scope_collection: str | None,
+    ) -> list[Hit]:
+        def matches(h: Hit) -> bool:
+            rel = h.metadata.get("rel_path") or h.source or ""
+            coll = h.metadata.get("collection") or ""
+            src = h.source or ""
+            if source_filter and src and source_filter.lower() in src.lower():
+                return True
+            if scope_collection and coll.lower() == scope_collection.lower():
+                return True
+            if scope_relpaths and rel.replace("\\", "/") in scope_relpaths:
+                return True
+            if scope_basenames and src in scope_basenames:
+                return True
+            if not source_filter and not scope_basenames and not scope_relpaths and not scope_collection:
+                return True
+            return False
+
+        filtered = [h for h in hits if matches(h)]
+        if filtered:
+            log.info("scope_filter_applied", after=len(filtered))
+            return filtered
+        log.warning("scope_filter_no_match")
+        return []
+
+    def _literal_hits(
+        self,
+        query: str,
+        index,
+        *,
+        source_filter: str | None,
+        scope_basenames: set[str],
+        scope_relpaths: set[str],
+        scope_collection: str | None,
+    ) -> list[Hit]:
+        """Substring / compact-alnum match over child chunks (find-in-files style)."""
+        if not literal_terms(query):
+            return []
+
+        hits: list[Hit] = []
+        rank = 0
+        for node in self._get_node_map(index).values():
+            if not isinstance(node, TextNode) or not node.metadata.get("parent_id"):
+                continue
+            text = (node.get_content(metadata_mode="none") or "").strip()
+            if not text:
+                continue
+
+            matched, strong = literal_match(text, query)
+            if not matched:
+                continue
+
+            meta = node.metadata or {}
+            rank += 1
+            hit = Hit(
+                id=text_id(text),
+                text=text,
+                parent_id=meta.get("parent_id"),
+                source=meta.get("source"),
+                score=0.92 if strong else 0.75,
+                metadata={
+                    "rank": rank,
+                    "page": meta.get("page"),
+                    "rel_path": meta.get("rel_path"),
+                    "collection": meta.get("collection"),
+                    "node": node,
+                    "_from_literal": True,
+                    "_literal_strong": strong,
+                },
+            )
+            hits.append(hit)
+
+        if source_filter or scope_basenames or scope_relpaths or scope_collection:
+            hits = self._apply_scope(
+                hits,
+                source_filter=source_filter,
+                scope_basenames=scope_basenames,
+                scope_relpaths=scope_relpaths,
+                scope_collection=scope_collection,
+            )
+
+        cap = settings.bm25_top_n
+        if len(hits) > cap:
+            log.info("literal_cap", kept=cap, total=len(hits))
+        if hits:
+            log.info("literal_hits", count=len(hits[:cap]), strong=sum(1 for h in hits if h.metadata.get("_literal_strong")))
+        return hits[:cap]
 
     def _vector_hits(self, index, query: str) -> list[Hit]:
         nodes = index.as_retriever(similarity_top_k=settings.vector_top_k).retrieve(query)
@@ -242,6 +389,8 @@ class HybridRetriever:
                     metadata={
                         "rank": i + 1,
                         "page": n.metadata.get("page"),
+                        "rel_path": n.metadata.get("rel_path"),
+                        "collection": n.metadata.get("collection"),
                         "node": n,
                     },
                 ))
@@ -263,7 +412,7 @@ class HybridRetriever:
         return hits
 
     @staticmethod
-    def _rrf_merge(vec: list[Hit], bm25: list[Hit]) -> list[Hit]:
+    def _rrf_merge(vec: list[Hit], bm25: list[Hit], literal: list[Hit] | None = None) -> list[Hit]:
         scores: dict[str, float] = {}
         payloads: dict[str, Hit] = {}
         rrf_k = settings.rrf_k
@@ -277,6 +426,11 @@ class HybridRetriever:
             scores[hit.id] = scores.get(hit.id, 0) + 1 / (hit.metadata.get("rank", 1) + rrf_k)
             p = payloads.setdefault(hit.id, hit.model_copy(deep=True))
             p.metadata["_from_bm25"] = True
+
+        for hit in literal or []:
+            scores[hit.id] = scores.get(hit.id, 0) + 1 / (hit.metadata.get("rank", 1) + rrf_k)
+            p = payloads.setdefault(hit.id, hit.model_copy(deep=True))
+            p.metadata["_from_literal"] = True
 
         for hit_id, hit in payloads.items():
             hit.metadata["rrf_score"] = scores[hit_id]
@@ -315,32 +469,47 @@ class HybridRetriever:
         *,
         rerank_input_n: int = 0,
     ) -> tuple[list[Hit], float, int]:
+        del fallback
         reranked_n = len(hits)
         log.info("rerank_start", rerank_input_n=rerank_input_n or reranked_n)
 
         if not hits:
-            if fallback:
-                return [fallback.model_copy(update={"score": fallback.score or 0.0})], 0.0, 0
             return [], 0.0, 0
+
+        strong_literal = [
+            h.model_copy(update={"score": h.score or 0.92})
+            for h in hits if h.metadata.get("_literal_strong")
+        ]
+        to_rerank = [h for h in hits if not h.metadata.get("_literal_strong")]
+
+        if not to_rerank:
+            return strong_literal[:top_k], 0.0, reranked_n
 
         if self._reranker is None:
             log.warning("rerank_skipped", reason="reranker_not_loaded")
-            return hits[:top_k], 0.0, reranked_n
+            merged = strong_literal + to_rerank
+            return merged[:top_k], 0.0, reranked_n
 
         t0 = time.perf_counter()
-        raw = self._reranker.predict([[query, h.text] for h in hits])
+        raw = self._reranker.predict([[query, h.text] for h in to_rerank])
         rerank_ms = (time.perf_counter() - t0) * 1000.0
 
         scored = sorted(
-            [h.model_copy(update={"score": _sigmoid(s)}) for h, s in zip(hits, raw)],
+            [h.model_copy(update={"score": _sigmoid(s)}) for h, s in zip(to_rerank, raw)],
             key=lambda h: h.score,
             reverse=True,
-        )[:top_k]
+        )
 
-        kept = [h for h in scored if h.score >= settings.rerank_min_score]
+        kept = strong_literal + [h for h in scored if h.score >= settings.rerank_min_score]
+        kept = kept[:top_k]
         if kept:
             return kept, rerank_ms, reranked_n
-        if fallback and fallback.id not in {h.id for h in scored}:
-            return [fallback.model_copy(update={"score": fallback.score or 0.0})], rerank_ms, reranked_n
-        return (scored[:1] if scored else []), rerank_ms, reranked_n
+
+        log.warning(
+            "rerank_no_confident_hits",
+            best_score=round(scored[0].score, 4) if scored else None,
+            min_score=settings.rerank_min_score,
+            literal_strong=len(strong_literal),
+        )
+        return strong_literal[:top_k], rerank_ms, reranked_n
         

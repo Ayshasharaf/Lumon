@@ -202,8 +202,9 @@ class IndexWorker:
 
 
 class FolderHandler(FileSystemEventHandler):
-    def __init__(self, enqueue_fn: Callable[[str], None]):
+    def __init__(self, enqueue_fn: Callable[[str], None], enqueue_all_fn: Callable[[], None] | None = None):
         self._enqueue = enqueue_fn
+        self._enqueue_all = enqueue_all_fn
         self._last_event = 0
 
     def on_created(self, event):
@@ -214,6 +215,14 @@ class FolderHandler(FileSystemEventHandler):
         if not event.is_directory:
             self._handle(event.src_path, "modified")
 
+    def on_deleted(self, event):
+        if not event.is_directory:
+            log.info("watcher_event", event_type="deleted", path=event.src_path)
+            if self._enqueue_all:
+                self._enqueue_all()
+            else:
+                self._handle(event.src_path, "deleted")
+
     def _handle(self, path: str, event_type: str):
         now = time.time()
         if now - self._last_event < 2:
@@ -223,8 +232,8 @@ class FolderHandler(FileSystemEventHandler):
         self._enqueue(path)
 
 
-def start_watcher(folder: str, enqueue_fn: Callable[[str], None]):
-    handler = FolderHandler(enqueue_fn)
+def start_watcher(folder: str, enqueue_fn: Callable[[str], None], enqueue_all_fn: Callable[[], None] | None = None):
+    handler = FolderHandler(enqueue_fn, enqueue_all_fn)
     observer = Observer()
     observer.schedule(handler, folder, recursive=True)
     observer.start()

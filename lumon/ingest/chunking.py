@@ -19,8 +19,37 @@ _child_splitter = SentenceSplitter(
     chunk_overlap=settings.child_chunk_overlap,
 )
 
+_OCR_MIN_CHARS = 20
+
+
+def _refresh_splitters() -> None:
+    global _parent_splitter, _child_splitter
+    _parent_splitter = SentenceSplitter(
+        chunk_size=settings.parent_chunk_size,
+        chunk_overlap=settings.parent_chunk_overlap,
+    )
+    _child_splitter = SentenceSplitter(
+        chunk_size=settings.child_chunk_size,
+        chunk_overlap=settings.child_chunk_overlap,
+    )
+
+
+def _rel_path(abs_path: str) -> str:
+    folder = os.path.realpath(settings.folder)
+    try:
+        rel = os.path.relpath(os.path.realpath(abs_path), folder)
+    except ValueError:
+        rel = os.path.basename(abs_path)
+    return rel.replace("\\", "/")
+
+
+def _collection_from_rel(rel: str) -> str:
+    parts = rel.replace("\\", "/").split("/")
+    return parts[0] if len(parts) > 1 else ""
+
 
 def load_documents_from_paths(paths: list[str]) -> list[Document]:
+    _refresh_splitters()
     if not paths:
         return []
     pdfs = [p for p in paths if p.lower().endswith(".pdf")]
@@ -40,16 +69,59 @@ def load_documents_from_paths(paths: list[str]) -> list[Document]:
 
 
 def _ensure_source_page_metadata(doc: Document) -> None:
+    fpath = doc.metadata.get("file_path") or doc.id_
+    rel = _rel_path(fpath) if fpath else doc.metadata.get("file_name", "unknown")
+    basename = os.path.basename(rel)
     if "source" not in doc.metadata:
-        fname = doc.metadata.get("file_name")
-        if not fname and doc.metadata.get("file_path"):
-            fname = os.path.basename(doc.metadata["file_path"])
-        doc.metadata["source"] = fname or "unknown"
+        doc.metadata["source"] = basename
+    doc.metadata.setdefault("rel_path", rel)
+    doc.metadata.setdefault("collection", _collection_from_rel(rel))
     if "page" not in doc.metadata:
         doc.metadata["page"] = None
-    fpath = doc.metadata.get("file_path")
     if fpath and not doc.id_:
         doc.id_ = fpath
+
+
+def _ocr_page_image(page) -> str:
+    try:
+        import pytesseract
+        pix = page.get_pixmap(dpi=200)
+        img = pix.pil_image()
+        return (pytesseract.image_to_string(img, lang=settings.ocr_lang) or "").strip()
+    except Exception:
+        return ""
+
+
+def _extract_pdf_page_text(page, page_num: int, path: str) -> tuple[str, bool]:
+    text = (page.extract_text() or "").strip()
+    if len(text) >= _OCR_MIN_CHARS:
+        return text, False
+
+    # Try PyMuPDF for better extraction
+    try:
+        import fitz
+        doc = fitz.open(path)
+        fitz_text = (doc[page_num - 1].get_text() or "").strip()
+        doc.close()
+        if len(fitz_text) >= _OCR_MIN_CHARS:
+            return fitz_text, False
+    except Exception:
+        fitz_text = text
+
+    if settings.ocr_enabled:
+        try:
+            import fitz
+            doc = fitz.open(path)
+            ocr_text = _ocr_page_image(doc[page_num - 1])
+            doc.close()
+            if len(ocr_text) >= _OCR_MIN_CHARS:
+                return ocr_text, True
+        except Exception:
+            pass
+
+    if fitz_text:
+        return fitz_text, False
+    return f"[No extractable text on page {page_num}: {os.path.basename(path)}]", False
 
 
 def _load_one_pdf(path: str) -> list[Document]:
@@ -59,22 +131,26 @@ def _load_one_pdf(path: str) -> list[Document]:
         raise ImportError("Install pypdf to index PDFs: pip install pypdf") from e
 
     basename = os.path.basename(path)
+    rel = _rel_path(path)
     reader = PdfReader(path)
     docs: list[Document] = []
+    ocr_used = False
 
     for page_num, page in enumerate(reader.pages, start=1):
-        text = (page.extract_text() or "").strip()
-        if not text:
-            text = f"[No extractable text on page {page_num}: {basename}]"
+        text, used_ocr = _extract_pdf_page_text(page, page_num, path)
+        ocr_used = ocr_used or used_ocr
         docs.append(Document(
             text=text,
             id_=path,
             metadata={
                 "file_path": path,
                 "file_name": basename,
+                "rel_path": rel,
+                "collection": _collection_from_rel(rel),
                 "file_type": "application/pdf",
                 "source": basename,
                 "page": page_num,
+                "ocr_used": used_ocr,
             },
         ))
 
@@ -85,11 +161,16 @@ def _load_one_pdf(path: str) -> list[Document]:
             metadata={
                 "file_path": path,
                 "file_name": basename,
+                "rel_path": rel,
+                "collection": _collection_from_rel(rel),
                 "file_type": "application/pdf",
                 "source": basename,
                 "page": 1,
+                "ocr_used": False,
             },
         ))
+    if ocr_used:
+        docs[0].metadata["pdf_ocr_used"] = True
     return docs
 
 
@@ -100,6 +181,7 @@ def _load_one_docx(path: str) -> list[Document]:
         raise ImportError("Install python-docx to index Word files: pip install python-docx") from e
 
     basename = os.path.basename(path)
+    rel = _rel_path(path)
     doc = DocxDocument(path)
     full_text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
 
@@ -112,20 +194,26 @@ def _load_one_docx(path: str) -> list[Document]:
         metadata={
             "file_path": path,
             "file_name": basename,
+            "rel_path": rel,
+            "collection": _collection_from_rel(rel),
             "file_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "source": basename,
             "page": None,
+            "ocr_used": False,
         },
     )]
 
 
 def documents_to_nodes(documents) -> tuple[list[TextNode], dict[str, dict]]:
     """Split documents into parent chunks and child nodes for hybrid retrieval."""
+    _refresh_splitters()
     parents: dict[str, dict] = {}
     children: list[TextNode] = []
 
     for doc in documents:
         source = doc.metadata.get("source") or doc.metadata.get("file_name", "unknown")
+        rel_path = doc.metadata.get("rel_path", source)
+        collection = doc.metadata.get("collection", "")
         page = doc.metadata.get("page")
         ref_doc_id = doc.id_ or doc.metadata.get("file_path")
         text = (doc.text or "").strip()
@@ -137,7 +225,13 @@ def documents_to_nodes(documents) -> tuple[list[TextNode], dict[str, dict]]:
             if not ptext:
                 continue
             parent_id = str(uuid.uuid4())
-            parents[parent_id] = {"text": ptext, "source": source, "page": page}
+            parents[parent_id] = {
+                "text": ptext,
+                "source": source,
+                "rel_path": rel_path,
+                "collection": collection,
+                "page": page,
+            }
 
             for ctext in _child_splitter.split_text(ptext):
                 ctext = ctext.strip()
@@ -145,7 +239,13 @@ def documents_to_nodes(documents) -> tuple[list[TextNode], dict[str, dict]]:
                     continue
                 node = TextNode(
                     text=ctext,
-                    metadata={"parent_id": parent_id, "source": source, "page": page},
+                    metadata={
+                        "parent_id": parent_id,
+                        "source": source,
+                        "rel_path": rel_path,
+                        "collection": collection,
+                        "page": page,
+                    },
                 )
                 if ref_doc_id:
                     node.relationships[NodeRelationship.SOURCE] = RelatedNodeInfo(
@@ -154,4 +254,18 @@ def documents_to_nodes(documents) -> tuple[list[TextNode], dict[str, dict]]:
                 children.append(node)
 
     return children, parents
-    
+
+
+def indexing_stats(documents, children: list, parents: dict) -> dict:
+    """Aggregate stats for SQLite metadata after indexing."""
+    pages = {d.metadata.get("page") for d in documents if d.metadata.get("page")}
+    ocr_pages = sum(1 for d in documents if d.metadata.get("ocr_used"))
+    rel = documents[0].metadata.get("rel_path", "") if documents else ""
+    return {
+        "page_count": len(pages) if pages else (1 if documents else 0),
+        "chunk_count": len(children),
+        "parent_count": len(parents),
+        "ocr_pages": ocr_pages,
+        "rel_path": rel,
+        "collection": documents[0].metadata.get("collection", "") if documents else "",
+    }

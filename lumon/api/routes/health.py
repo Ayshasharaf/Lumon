@@ -35,5 +35,5 @@ def health_body() -> dict:
 @router.get("/health")
 def health():
     body = health_body()
-    status_code = 200 if body["status"] == "ready" else 503
+    status_code = 200 if body["status"] in ("ready", "indexing", "degraded") else 503
     return JSONResponse(content=body, status_code=status_code)

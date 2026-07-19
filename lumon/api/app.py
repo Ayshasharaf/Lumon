@@ -7,7 +7,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from lumon.api.routes import ask, files, health
+from lumon.db import init_db
+from lumon.api.routes import ask, chat, files, health, settings
 from lumon.api.state import state
 from lumon.chat.engine import build_chat_engine, get_retriever
 from lumon.ingest.indexer import FOLDER, init_models, load_or_create_index, sync_new_files
@@ -22,12 +23,14 @@ def _reload_bm25() -> None:
     retriever = get_retriever()
     if retriever:
         retriever.reload_bm25()
+        retriever.invalidate_cache()
     state.parents = load_parents()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     log.info("startup_begin")
+    init_db()
     init_models()
 
     state.index = load_or_create_index()
@@ -43,7 +46,11 @@ async def lifespan(app: FastAPI):
     await state.index_worker.start()
     state.index_worker.enqueue_sync_all()
 
-    state.observer = start_watcher(FOLDER, state.index_worker.enqueue_path)
+    state.observer = start_watcher(
+        FOLDER,
+        state.index_worker.enqueue_path,
+        state.index_worker.enqueue_sync_all,
+    )
     log.info("startup_ready", health_status=health._health_status())
 
     yield
@@ -83,6 +90,8 @@ def create_app() -> FastAPI:
     application.include_router(health.router)
     application.include_router(ask.router)
     application.include_router(files.router)
+    application.include_router(settings.router)
+    application.include_router(chat.router)
 
     return application
 

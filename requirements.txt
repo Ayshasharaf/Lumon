@@ -11,4 +11,8 @@ watchdog
 pytest>=8.0
 structlog>=24.0
 python-multipart
- python-docx
+python-docx
+nltk
+pymupdf>=1.24
+pytesseract>=0.3
+Pillow>=10.0

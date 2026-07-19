@@ -7,14 +7,16 @@ from enum import Enum
 
 class Intent(Enum):
     LIST_FILES = "list"
-    SUMMARIZE  = "summarize"
-    QA         = "qa"
+    SUMMARIZE = "summarize"
+    TASKS = "tasks"
+    QA = "qa"
 
 
 class ChatMode(Enum):
-    LIST      = "list"
+    LIST = "list"
     SUMMARIZE = "summarize"
-    QA        = "qa"
+    STRUCTURED = "structured"
+    QA = "qa"
 
 
 _LIST_TRIGGERS = (
@@ -25,20 +27,28 @@ _LIST_TRIGGERS = (
 
 _SUMMARY_TRIGGERS = (
     "summarize my documents", "summarize all", "summarize everything",
+    "summarise my documents", "summarise all", "summarise everything",
     "what topics are covered", "what do my documents cover",
     "give me a summary", "give a summary",
-    "summarize the", "summarise the",
-    "summarize ", "summarise ",
-    "summary of", "summary about",
-    "what does it say about", "what do they say about",
-    "what does the document say", "what does the file say",
+    "tl;dr", "tldr",
 )
 
+_SUMMARY_PREFIXES = (
+    "summarize the ", "summarise the ",
+    "summarize ", "summarise ",
+    "summary of ", "summary about ",
+)
+
+_TASK_TRIGGERS = (
+    "what tasks", "which tasks", "list tasks", "action items",
+    "to do", "todo", "to-do", "assigned to", "who is assigned",
+    "who is responsible", "deadlines", "due dates", "open items",
+    "what needs to be done", "pending tasks",
+)
 
 @dataclass(frozen=True)
 class RoutePlan:
     mode: ChatMode
-
     intent: Intent
     summary_topic: str | None = None
 
@@ -47,6 +57,10 @@ def classify(question: str) -> Intent:
     q = question.lower().strip()
     if any(t in q for t in _LIST_TRIGGERS):
         return Intent.LIST_FILES
+    if any(t in q for t in _TASK_TRIGGERS):
+        return Intent.TASKS
+    if any(q.startswith(p) for p in _SUMMARY_PREFIXES):
+        return Intent.SUMMARIZE
     if any(t in q for t in _SUMMARY_TRIGGERS):
         return Intent.SUMMARIZE
     return Intent.QA
@@ -66,15 +80,6 @@ def extract_summary_topic(question: str) -> str | None:
             topic = question[len(prefix):].strip(" .")
             return None if topic.lower() in _GENERIC else (topic or None)
 
-    for phrase in (
-        "what does it say about", "what do they say about",
-        "what does the document say", "what does the file say",
-        "what does", "what do",
-    ):
-        if q.startswith(phrase):
-            topic = question[len(phrase):].strip(" .")
-            return topic or None
-
     return None
 
 
@@ -82,6 +87,8 @@ def route(question: str) -> RoutePlan:
     intent = classify(question)
     if intent == Intent.LIST_FILES:
         return RoutePlan(mode=ChatMode.LIST, intent=intent)
+    if intent == Intent.TASKS:
+        return RoutePlan(mode=ChatMode.STRUCTURED, intent=intent)
     if intent == Intent.SUMMARIZE:
         return RoutePlan(
             mode=ChatMode.SUMMARIZE,

@@ -6,7 +6,7 @@ import structlog
 from llama_index.core import StorageContext, VectorStoreIndex, load_index_from_storage
 
 from config.settings import settings
-from lumon.ingest.chunking import documents_to_nodes, load_documents_from_paths
+from lumon.ingest.chunking import documents_to_nodes, indexing_stats, load_documents_from_paths
 from lumon.ingest.orphans import record_orphan_warning
 from lumon.ingest.sync import (
     all_files,
@@ -17,6 +17,8 @@ from lumon.ingest.sync import (
     save_parents,
     save_tracked,
 )
+from lumon.db.metadata import delete_file_meta, reset_db, upsert_file
+from lumon.ingest.status import clear_file_status, set_file_status
 
 log = structlog.get_logger(__name__)
 
@@ -61,6 +63,32 @@ def init_models() -> None:
     log.info("models_initialized", embed_device=settings.embed_device)
 
 
+def reload_models() -> None:
+    """Re-initialize LLM and embedding models after settings change."""
+    global _models_initialized
+    _models_initialized = False
+    init_models()
+
+
+def _clear_storage() -> None:
+    """Wipe vector index files. SQLite lives outside storage/ — reset handle if needed."""
+    reset_db()
+    if os.path.isdir(PERSIST_DIR):
+        shutil.rmtree(PERSIST_DIR)
+
+
+def rebuild_index_from_scratch():
+    """Clear persisted index and rebuild from all files in my_folder/."""
+    os.makedirs(FOLDER, exist_ok=True)
+    _clear_storage()
+    save_tracked({})
+    files = all_files()
+    index = _build_index_from_files(files)
+    _persist_index(index)
+    save_tracked({f: get_file_hash(f) for f in files})
+    return index
+
+
 def _remove_parents_for_sources(parents: dict, sources: set[str]) -> dict:
     for pid in [p for p, d in parents.items() if d.get("source") in sources]:
         del parents[pid]
@@ -71,17 +99,46 @@ def _sources_from_paths(paths: list[str]) -> set[str]:
     return {os.path.basename(p) for p in paths}
 
 
+def _record_files_metadata(documents, children, parents) -> None:
+    by_rel: dict[str, list] = {}
+    for doc in documents:
+        rel = doc.metadata.get("rel_path") or os.path.basename(doc.metadata.get("file_path", "unknown"))
+        by_rel.setdefault(rel, []).append(doc)
+
+    for rel, docs in by_rel.items():
+        rel_children = [c for c in children if (c.metadata or {}).get("rel_path") == rel]
+        rel_parents = {k: v for k, v in parents.items() if v.get("rel_path") == rel or v.get("source") == os.path.basename(rel)}
+        stats = indexing_stats(docs, rel_children, rel_parents)
+        fpath = docs[0].metadata.get("file_path") or os.path.join(FOLDER, rel)
+        upsert_file(
+            rel,
+            basename=os.path.basename(rel),
+            collection=stats.get("collection", ""),
+            size_bytes=os.path.getsize(fpath) if os.path.isfile(fpath) else 0,
+            file_hash=get_file_hash(fpath) if os.path.isfile(fpath) else "",
+            page_count=stats["page_count"],
+            chunk_count=stats["chunk_count"],
+            parent_count=stats["parent_count"],
+            ocr_pages=stats["ocr_pages"],
+            status="indexed",
+        )
+
+
 def _build_index_from_files(files: list[str]):
     os.makedirs(FOLDER, exist_ok=True)
     if not files:
         index = VectorStoreIndex([])
         parents = {}
+        children = []
+        documents = []
     else:
         documents = load_documents_from_paths(files)
         children, parents = documents_to_nodes(documents)
         index = VectorStoreIndex(nodes=children) if children else VectorStoreIndex([])
     save_parents(parents)
     rebuild_bm25(index)
+    if documents:
+        _record_files_metadata(documents, children, parents)
     return index
 
 
@@ -98,9 +155,8 @@ def _ensure_auxiliary(index) -> None:
 def load_or_create_index():
     tracked = load_tracked()
     if tracked.get("_loader_v") != LOADER_VERSION:
-        if os.path.isdir(PERSIST_DIR):
-            log.info("indexer_version_changed", action="clear_storage")
-            shutil.rmtree(PERSIST_DIR)
+        log.info("indexer_version_changed", action="clear_storage")
+        _clear_storage()
         save_tracked({})
         tracked = {}
 
@@ -119,39 +175,104 @@ def load_or_create_index():
     return index
 
 
+def _sync_one_file(index, fpath: str, parents: dict) -> tuple[list, list, dict]:
+    """Index a single file with pipeline stage reporting."""
+    rel = os.path.relpath(fpath, FOLDER).replace("\\", "/")
+    basename = os.path.basename(rel)
+    set_file_status(rel, status="processing", stage="parsing")
+    upsert_file(rel, basename=basename, status="processing", stage="parsing")
+
+    try:
+        index.delete_ref_doc(fpath, delete_from_docstore=True)
+    except Exception as exc:
+        log.warning("delete_ref_doc_failed", doc_id=fpath, error=str(exc))
+        record_orphan_warning(fpath)
+
+    parents = _remove_parents_for_sources(parents, {basename})
+
+    set_file_status(rel, status="processing", stage="chunking")
+    upsert_file(rel, basename=basename, status="processing", stage="chunking")
+    docs = load_documents_from_paths([fpath])
+    children, new_parents = documents_to_nodes(docs)
+    parents.update(new_parents)
+
+    set_file_status(rel, status="processing", stage="embedding")
+    upsert_file(rel, basename=basename, status="processing", stage="embedding")
+    for node in children:
+        index.insert(node)
+
+    set_file_status(rel, status="processing", stage="writing")
+    upsert_file(rel, basename=basename, status="processing", stage="writing")
+    save_parents(parents)
+    _record_files_metadata(docs, children, parents)
+    clear_file_status(rel)
+    return docs, children, parents
+
+
 def sync_new_files(index):
     tracked = load_tracked()
+    current = set(all_files())
+    tracked_paths = {k for k in tracked if k != "_loader_v"}
+
+    removed = tracked_paths - current
+    if removed:
+        log.info("index_sync_removed", file_count=len(removed))
+        parents = load_parents()
+        removed_sources = _sources_from_paths(list(removed))
+        for fpath in removed:
+            try:
+                index.delete_ref_doc(fpath, delete_from_docstore=True)
+            except Exception as exc:
+                log.warning("delete_ref_doc_failed", doc_id=fpath, error=str(exc))
+                record_orphan_warning(fpath)
+            tracked.pop(fpath, None)
+            rel = os.path.relpath(fpath, FOLDER).replace("\\", "/")
+            delete_file_meta(rel)
+        parents = _remove_parents_for_sources(parents, removed_sources)
+        save_parents(parents)
+
     new_files = [
-        f for f in all_files()
+        f for f in current
         if f not in tracked or tracked[f] != get_file_hash(f)
     ]
 
     if new_files:
         log.info("index_sync_start", file_count=len(new_files))
         parents = load_parents()
-        changed_sources = _sources_from_paths(new_files)
+        failed: list[str] = []
 
         for fpath in new_files:
+            rel = os.path.relpath(fpath, FOLDER).replace("\\", "/")
+            set_file_status(rel, status="queued")
+            upsert_file(rel, basename=os.path.basename(rel), status="queued")
+
+        for fpath in new_files:
+            rel = os.path.relpath(fpath, FOLDER).replace("\\", "/")
             try:
-                index.delete_ref_doc(fpath, delete_from_docstore=True)
+                _sync_one_file(index, fpath, parents)
+                tracked[fpath] = get_file_hash(fpath)
             except Exception as exc:
-                log.warning("delete_ref_doc_failed", doc_id=fpath, error=str(exc))
-                record_orphan_warning(fpath)
-            tracked[fpath] = get_file_hash(fpath)
-
-        parents = _remove_parents_for_sources(parents, changed_sources)
-        docs = load_documents_from_paths(new_files)
-        children, new_parents = documents_to_nodes(docs)
-        parents.update(new_parents)
-
-        for node in children:
-            index.insert(node)
+                reason = str(exc)[:200] or "Indexing failed"
+                log.exception("index_file_failed", path=fpath, error=reason)
+                set_file_status(rel, status="failed", reason=reason)
+                upsert_file(
+                    rel,
+                    basename=os.path.basename(rel),
+                    status="failed",
+                    failure_reason=reason,
+                )
+                failed.append(rel)
 
         save_parents(parents)
         _persist_index(index)
         rebuild_bm25(index)
         save_tracked(tracked)
-        log.info("index_sync_done")
+        log.info("index_sync_done", failed=len(failed))
+    elif removed:
+        _persist_index(index)
+        rebuild_bm25(index)
+        save_tracked(tracked)
+        log.info("index_sync_done", action="removed_only")
     else:
         log.info("index_up_to_date")
 
