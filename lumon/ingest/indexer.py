@@ -77,15 +77,49 @@ def _clear_storage() -> None:
         shutil.rmtree(PERSIST_DIR)
 
 
-def rebuild_index_from_scratch():
+def rebuild_index_from_scratch(progress_cb=None):
     """Clear persisted index and rebuild from all files in my_folder/."""
     os.makedirs(FOLDER, exist_ok=True)
     _clear_storage()
     save_tracked({})
     files = all_files()
-    index = _build_index_from_files(files)
+    total = len(files)
+
+    if progress_cb:
+        progress_cb(0, max(total, 1), "preparing")
+
+    if not files:
+        index = VectorStoreIndex([])
+        parents: dict = {}
+    else:
+        index = VectorStoreIndex([])
+        parents = {}
+        all_documents = []
+        all_children = []
+
+        for i, fpath in enumerate(files):
+            rel = os.path.relpath(fpath, FOLDER).replace("\\", "/")
+            if progress_cb:
+                progress_cb(i, total, rel)
+            documents = load_documents_from_paths([fpath])
+            children, new_parents = documents_to_nodes(documents)
+            parents.update(new_parents)
+            all_documents.extend(documents)
+            all_children.extend(children)
+            for node in children:
+                index.insert(node)
+
+        if progress_cb:
+            progress_cb(total, total, "building index")
+        if all_documents:
+            _record_files_metadata(all_documents, all_children, parents)
+
+    save_parents(parents)
+    rebuild_bm25(index)
     _persist_index(index)
     save_tracked({f: get_file_hash(f) for f in files})
+    if progress_cb:
+        progress_cb(total, total, "done")
     return index
 
 

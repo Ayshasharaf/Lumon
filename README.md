@@ -1,6 +1,14 @@
 # Lumon
 
-Private, local RAG for business documents. Upload files, ask questions, extract tasks — everything runs on your machine. No cloud required.
+Local-first document Q&A for private business files. Upload documents, ask questions, and get answers with source citations.
+
+![Lumon Chat interface](docs/images/lumon-chat.png)
+
+_The Chat page is ready for a question. Upload documents from the Knowledge Base page to get started._
+
+Documents, indexes, and chat data are stored locally by default. LLM requests go to the OpenAI-compatible endpoint you configure; use a local server such as LM Studio or Ollama to keep inference on your machine. Embedding and reranker model weights may download from Hugging Face on first use, so a fully offline first run requires those weights to be cached in advance.
+
+The API has no built-in authentication. Keep the server bound to `127.0.0.1` unless you add appropriate access controls before exposing it to a network.
 
 ## Quick start
 
@@ -28,6 +36,8 @@ Open **[http://127.0.0.1:8000](http://127.0.0.1:8000)**
 
 Place documents in `my_folder/` or upload them from the **Knowledge Base** page.
 
+The first startup may take a while while local embedding and reranker models are loaded or downloaded.
+
 ## What it does
 
 ```
@@ -37,7 +47,7 @@ Tasks   → extract action items from retrieved passages (no LLM)
 Chat    → multi-turn sessions persisted in SQLite, streaming responses
 ```
 
-Lumon combines **hybrid retrieval** (dense vectors + BM25), **RRF fusion**, **cross-encoder reranking**, and **parent–child chunking** (small chunks for search, larger parents for LLM context). See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design.
+Lumon combines **hybrid retrieval** (dense vectors + BM25), **RRF fusion**, **cross-encoder reranking**, and **parent–child chunking** (small chunks for search, larger parents for LLM context).
 
 ## Project layout
 
@@ -101,7 +111,7 @@ Most settings can also be changed at runtime from the **Settings** page. Values 
 
 ### Supported file types
 
-`.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.pptx`, `.html`
+`.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.pptx`, `.html`, `.xlsx`
 
 ## API
 
@@ -141,6 +151,8 @@ Query params: `?enrich=true` forces task extraction; `?debug=false` omits retrie
 pytest tests/
 ```
 
+This runs the automated test suite. It does not measure retrieval quality on your own document collection.
+
 ## Docker
 
 ```bash
@@ -148,13 +160,9 @@ docker build -t lumon .
 docker run -p 8000:8000 -v $(pwd)/my_folder:/app/my_folder lumon
 ```
 
-## Documentation
+## Design note
 
-| Doc | Contents |
-|-----|----------|
-| [ARCHITECTURE.md](ARCHITECTURE.md) | RAG design, code flow, component map, data stores |
-| [CODEBASE.md](CODEBASE.md) | File-by-file guide for contributors |
-| [LIMITATIONS.md](LIMITATIONS.md) | Current limits, known issues, spelling/model behavior, future work |
+[Simple RAG architecture](docs/SIMPLE_RAG_ARCHITECTURE.md) is a proposal for the retrieval direction, not a complete description of every behavior in the current implementation.
 
 ## Local-first stack
 

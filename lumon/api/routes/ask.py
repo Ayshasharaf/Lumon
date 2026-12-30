@@ -21,6 +21,8 @@ class Question(BaseModel):
     scope_files: list[str] = Field(default_factory=list)
     scope_collection: str | None = None
     scope_tags: list[str] = Field(default_factory=list)
+    output_mode: str | None = None
+    session_label: str | None = None
 
 
 def _to_response(result, session_id: str | None = None) -> dict:
@@ -62,6 +64,8 @@ def ask_question(
         scope_tags=body.scope_tags or None,
         force_enrich=enrich,
         include_debug=debug,
+        output_mode=body.output_mode,
+        session_label=body.session_label,
     )
     payload = _to_response(result)
     log.info(
@@ -101,6 +105,8 @@ def ask_stream(
             scope_tags=body.scope_tags or None,
             force_enrich=enrich,
             include_debug=debug,
+            output_mode=body.output_mode,
+            session_label=body.session_label,
         ):
             yield f"data: {json.dumps(evt)}\n\n"
 

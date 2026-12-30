@@ -31,7 +31,7 @@ SETTING_DEFS: tuple[SettingDef, ...] = (
     SettingDef("llm_base_url", "Base URL", "llm", "text", None, "e.g. http://127.0.0.1:1234/v1"),
     SettingDef("llm_api_key", "API Key", "llm", "password", None, "Local servers often accept any value"),
     SettingDef("llm_temperature", "Temperature", "llm", "float", 0.1, min_val=0.0, max_val=2.0),
-    SettingDef("llm_max_tokens", "Max tokens", "llm", "number", 512, min_val=50, max_val=8192),
+    SettingDef("llm_max_tokens", "Max tokens", "llm", "number", 2048, min_val=50, max_val=8192),
     SettingDef("llm_context_window", "Context window", "llm", "number", 8192, min_val=2048, max_val=128000),
     SettingDef("llm_call_timeout", "Call timeout (s)", "llm", "float", 30.0, min_val=5.0, max_val=600.0),
     # Embedding
@@ -75,9 +75,32 @@ SETTING_DEFS: tuple[SettingDef, ...] = (
     SettingDef("vector_top_k", "Vector top-K", "retrieval", "number", 20, min_val=5, max_val=50),
     SettingDef("bm25_top_n", "BM25 top-N", "retrieval", "number", 30, min_val=5, max_val=50),
     SettingDef("rerank_top_k", "Rerank top-K", "retrieval", "number", 6, min_val=1, max_val=20),
-    SettingDef("rerank_min_score", "Rerank min score", "retrieval", "float", 0.15, min_val=0.0, max_val=1.0),
+    SettingDef("rerank_min_score", "Rerank min score", "retrieval", "float", 0.08, min_val=0.0, max_val=1.0),
     SettingDef("rerank_input_cap", "Rerank input cap", "retrieval", "number", 15, min_val=3, max_val=30),
-    SettingDef("memory_token_limit", "Memory tokens", "retrieval", "number", 400, min_val=200, max_val=2000),
+    SettingDef("memory_token_limit", "Memory tokens", "retrieval", "number", 1200, min_val=200, max_val=4000),
+    SettingDef("spellcheck_enabled", "Spell-check queries", "retrieval", "select", "true",
+               options=("true", "false"), hint="Fix typos using indexed vocabulary"),
+    SettingDef("query_rewrite_enabled", "LLM query rewrite", "retrieval", "select", "true",
+               options=("true", "false"), hint="Rewrite questions for better search before retrieval"),
+    SettingDef("reretrieval_enabled", "Re-search on weak results", "retrieval", "select", "true",
+               options=("true", "false"), hint="Search again with LLM-reformulated query if first pass is weak"),
+    SettingDef("llm_intent_router_enabled", "LLM intent router", "retrieval", "select", "true",
+               options=("true", "false"), hint="Classify list/summarize/tasks/qa via LLM instead of keywords only"),
+    SettingDef("scope_fallback_enabled", "Scope fallback", "retrieval", "select", "true",
+               options=("true", "false"), hint="If scoped search finds nothing, search all documents"),
+    SettingDef("multi_query_enabled", "Multi-query search", "retrieval", "select", "true",
+               options=("true", "false"), hint="Run 2–3 LLM query variants and merge results"),
+    SettingDef("llm_task_extraction_enabled", "LLM task extraction", "retrieval", "select", "false",
+               options=("true", "false"), hint="Use LLM for action items (slower, more accurate than regex)"),
+    SettingDef("agentic_retrieval_enabled", "Agentic search loop", "retrieval", "select", "true",
+               options=("true", "false"), hint="LLM evaluates results and searches again if needed (Cursor-style)"),
+    SettingDef("agentic_tools_enabled", "Agentic tools (compare / multi-step)", "retrieval", "select", "true",
+               options=("true", "false"), hint="For compare/compound questions: list files, search per file, extract tasks, then answer"),
+    SettingDef("agentic_max_steps", "Agentic max steps", "retrieval", "number", 3, min_val=1, max_val=5),
+    SettingDef("cross_session_memory_enabled", "Cross-session memory", "retrieval", "select", "true",
+               options=("true", "false"), hint="Recall relevant past chats from other sessions"),
+    SettingDef("cross_session_min_score", "Memory min similarity", "retrieval", "float", 0.55,
+               min_val=0.3, max_val=0.95),
     SettingDef("ocr_enabled", "OCR scanned PDFs", "ocr", "select", "false",
                options=("false", "true"), hint="Requires Tesseract installed locally", requires_reindex=True),
     SettingDef("ocr_lang", "OCR language", "ocr", "text", "eng"),
@@ -123,7 +146,19 @@ LOCAL_RECOMMENDATIONS = {
         "parent_chunk_overlap": 64,
         "child_chunk_size": 128,
         "child_chunk_overlap": 16,
-        "memory_token_limit": 400,
+        "memory_token_limit": 1200,
+        "spellcheck_enabled": "true",
+        "query_rewrite_enabled": "true",
+        "reretrieval_enabled": "true",
+        "llm_intent_router_enabled": "true",
+        "scope_fallback_enabled": "true",
+        "multi_query_enabled": "true",
+        "llm_task_extraction_enabled": "false",
+        "agentic_retrieval_enabled": "true",
+        "agentic_tools_enabled": "true",
+        "agentic_max_steps": 3,
+        "cross_session_memory_enabled": "true",
+        "cross_session_min_score": 0.55,
     },
 }
 
@@ -144,6 +179,25 @@ def load_saved() -> dict[str, Any]:
 def save_settings(values: dict[str, Any]) -> None:
     with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
         json.dump(values, f, indent=2, sort_keys=True)
+
+
+def get_llm_model_history() -> list[str]:
+    saved = load_saved()
+    raw = saved.get("_llm_model_history", [])
+    if not isinstance(raw, list):
+        return []
+    return [str(x) for x in raw if x][:20]
+
+
+def append_llm_model_history(model_id: str) -> None:
+    mid = (model_id or "").strip()
+    if not mid:
+        return
+    saved = load_saved()
+    history = [h for h in get_llm_model_history() if h != mid]
+    history.insert(0, mid)
+    saved["_llm_model_history"] = history[:20]
+    save_settings(saved)
 
 
 def _coerce(defn: SettingDef, raw: Any) -> Any:
@@ -192,6 +246,13 @@ def validate_updates(updates: dict[str, Any]) -> tuple[dict[str, Any], list[str]
             coerced[key] = str(raw).lower() in ("true", "1", "yes")
             continue
 
+        if defn.key in ("spellcheck_enabled", "query_rewrite_enabled", "reretrieval_enabled",
+                        "llm_intent_router_enabled", "scope_fallback_enabled", "multi_query_enabled",
+                        "llm_task_extraction_enabled", "agentic_retrieval_enabled",
+                        "agentic_tools_enabled", "cross_session_memory_enabled"):
+            coerced[key] = str(raw).lower() in ("true", "1", "yes")
+            continue
+
         coerced[key] = val
 
     return coerced, errors
@@ -207,6 +268,11 @@ def public_view(settings_obj: Any) -> dict:
         if defn.key == "llm_api_key" and current:
             display = "••••••••"
         elif defn.key == "ocr_enabled":
+            display = "true" if current else "false"
+        elif defn.key in ("spellcheck_enabled", "query_rewrite_enabled", "reretrieval_enabled",
+                          "llm_intent_router_enabled", "scope_fallback_enabled", "multi_query_enabled",
+                          "llm_task_extraction_enabled", "agentic_retrieval_enabled",
+                          "agentic_tools_enabled", "cross_session_memory_enabled"):
             display = "true" if current else "false"
         else:
             display = current if current is not None else defn.default
@@ -232,6 +298,7 @@ def public_view(settings_obj: Any) -> dict:
         "saved_at": saved.get("_saved_at"),
         "settings_file": str(SETTINGS_FILE.name),
         "recommendations": LOCAL_RECOMMENDATIONS,
+        "llm_model_history": get_llm_model_history(),
     }
 
 

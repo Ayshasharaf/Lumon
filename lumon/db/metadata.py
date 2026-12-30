@@ -57,6 +57,15 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON chat_messages(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_files_collection ON files(collection);
+CREATE TABLE IF NOT EXISTS chat_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    answer_summary TEXT DEFAULT '',
+    embedding_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_memory_session ON chat_memory(session_id);
 """
 
 
@@ -76,6 +85,36 @@ def reset_db() -> None:
             except Exception:
                 pass
             _conn = None
+
+
+def _connect() -> sqlite3.Connection:
+    global _conn
+    _migrate_legacy_db()
+    conn = sqlite3.connect(_db_path(), check_same_thread=False, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(_SCHEMA)
+    _migrate_schema(conn)
+    conn.commit()
+    _conn = conn
+    return conn
+
+
+def _ensure_conn() -> sqlite3.Connection:
+    """Return a live connection, reopening after reset_db() or close."""
+    global _conn
+    if _conn is not None:
+        try:
+            _conn.execute("SELECT 1")
+            return _conn
+        except sqlite3.ProgrammingError:
+            _conn = None
+    return _connect()
+
+
+def init_db() -> None:
+    with _lock:
+        _ensure_conn()
 
 
 def _migrate_legacy_db() -> None:
@@ -102,37 +141,28 @@ def _truncate(text: str, n: int = 60) -> str:
     return s[: n - 1] + "…"
 
 
-def init_db() -> None:
-    global _conn
-    with _lock:
-        if _conn is not None:
-            return
-        _migrate_legacy_db()
-        _conn = sqlite3.connect(_db_path(), check_same_thread=False, timeout=30)
-        _conn.row_factory = sqlite3.Row
-        _conn.execute("PRAGMA journal_mode=WAL")
-        _conn.executescript(_SCHEMA)
-        _migrate_schema(_conn)
-        _conn.commit()
-
-
 def get_db() -> sqlite3.Connection:
-    if _conn is None:
-        init_db()
-    assert _conn is not None
-    return _conn
+    with _lock:
+        return _ensure_conn()
 
 
 @contextmanager
 def db_tx() -> Iterator[sqlite3.Connection]:
-    conn = get_db()
     with _lock:
+        conn = _ensure_conn()
         try:
             yield conn
             conn.commit()
         except Exception:
             conn.rollback()
             raise
+
+
+@contextmanager
+def db_read() -> Iterator[sqlite3.Connection]:
+    """Hold the DB lock for read queries (safe during reindex reset_db)."""
+    with _lock:
+        yield _ensure_conn()
 
 
 def _now() -> str:
@@ -186,16 +216,16 @@ def delete_file_meta(path: str) -> None:
 
 
 def list_files_meta() -> list[dict[str, Any]]:
-    conn = get_db()
-    rows = conn.execute(
-        """
-        SELECT f.*, GROUP_CONCAT(ft.tag, ',') AS tags
-        FROM files f
-        LEFT JOIN file_tags ft ON ft.file_path = f.path
-        GROUP BY f.path
-        ORDER BY f.path COLLATE NOCASE
-        """
-    ).fetchall()
+    with db_read() as conn:
+        rows = conn.execute(
+            """
+            SELECT f.*, GROUP_CONCAT(ft.tag, ',') AS tags
+            FROM files f
+            LEFT JOIN file_tags ft ON ft.file_path = f.path
+            GROUP BY f.path
+            ORDER BY f.path COLLATE NOCASE
+            """
+        ).fetchall()
     out = []
     for r in rows:
         d = dict(r)
@@ -205,16 +235,16 @@ def list_files_meta() -> list[dict[str, Any]]:
 
 
 def list_collections() -> list[dict[str, Any]]:
-    conn = get_db()
-    rows = conn.execute(
-        """
-        SELECT collection AS name, COUNT(*) AS file_count
-        FROM files
-        WHERE collection != ''
-        GROUP BY collection
-        ORDER BY collection COLLATE NOCASE
-        """
-    ).fetchall()
+    with db_read() as conn:
+        rows = conn.execute(
+            """
+            SELECT collection AS name, COUNT(*) AS file_count
+            FROM files
+            WHERE collection != ''
+            GROUP BY collection
+            ORDER BY collection COLLATE NOCASE
+            """
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -235,16 +265,16 @@ def files_for_tags(tags: list[str]) -> list[str]:
     if not tags:
         return []
     placeholders = ",".join("?" * len(tags))
-    conn = get_db()
-    rows = conn.execute(
-        f"""
-        SELECT file_path FROM file_tags
-        WHERE tag IN ({placeholders})
-        GROUP BY file_path
-        HAVING COUNT(DISTINCT tag) = ?
-        """,
-        [*tags, len(tags)],
-    ).fetchall()
+    with db_read() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT file_path FROM file_tags
+            WHERE tag IN ({placeholders})
+            GROUP BY file_path
+            HAVING COUNT(DISTINCT tag) = ?
+            """,
+            [*tags, len(tags)],
+        ).fetchall()
     return [r["file_path"] for r in rows]
 
 
@@ -269,6 +299,7 @@ def add_message(
     sources: list | None = None,
     metadata: dict | None = None,
     debug: dict | None = None,
+    session_label: str | None = None,
 ) -> int:
     ensure_session(session_id)
     with db_tx() as conn:
@@ -278,9 +309,11 @@ def add_message(
                 (session_id,),
             ).fetchone()
             if row and not (row["title"] or "").strip():
+                from lumon.retrieval.query import session_display_title
+                title = session_label or session_display_title(content)
                 conn.execute(
                     "UPDATE chat_sessions SET title = ? WHERE id = ?",
-                    (_truncate(content, 60), session_id),
+                    (_truncate(title, 60), session_id),
                 )
         cur = conn.execute(
             """
@@ -306,16 +339,16 @@ def add_message(
 
 
 def get_session_messages(session_id: str) -> list[dict[str, Any]]:
-    conn = get_db()
-    rows = conn.execute(
-        """
-        SELECT role, content, sources_json, metadata_json, debug_json, created_at
-        FROM chat_messages
-        WHERE session_id = ?
-        ORDER BY id
-        """,
-        (session_id,),
-    ).fetchall()
+    with db_read() as conn:
+        rows = conn.execute(
+            """
+            SELECT role, content, sources_json, metadata_json, debug_json, created_at
+            FROM chat_messages
+            WHERE session_id = ?
+            ORDER BY id
+            """,
+            (session_id,),
+        ).fetchall()
     out = []
     for r in rows:
         out.append({
@@ -329,28 +362,83 @@ def get_session_messages(session_id: str) -> list[dict[str, Any]]:
     return out
 
 
+def store_chat_memory(
+    session_id: str,
+    question: str,
+    answer_summary: str,
+    embedding: list[float],
+) -> None:
+    with db_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO chat_memory (session_id, question, answer_summary, embedding_json, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (session_id, question, answer_summary, json.dumps(embedding), _now()),
+        )
+
+
+def recall_chat_memory(
+    *,
+    exclude_session: str | None = None,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    with db_read() as conn:
+        if exclude_session:
+            rows = conn.execute(
+                """
+                SELECT session_id, question, answer_summary, embedding_json, created_at
+                FROM chat_memory
+                WHERE session_id != ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (exclude_session, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT session_id, question, answer_summary, embedding_json, created_at
+                FROM chat_memory
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+    return [
+        {
+            "session_id": r["session_id"],
+            "question": r["question"],
+            "answer_summary": r["answer_summary"],
+            "embedding": r["embedding_json"],
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+
+
 def delete_session(session_id: str) -> None:
     with db_tx() as conn:
         conn.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
 
 
 def list_sessions(limit: int = 20) -> list[dict[str, Any]]:
-    conn = get_db()
-    rows = conn.execute(
-        """
-        SELECT s.id, s.title, s.created_at, s.updated_at,
-               (SELECT content FROM chat_messages m
-                WHERE m.session_id = s.id AND m.role = 'user'
-                ORDER BY m.id ASC LIMIT 1) AS first_user,
-               (SELECT content FROM chat_messages m
-                WHERE m.session_id = s.id
-                ORDER BY m.id DESC LIMIT 1) AS last_msg
-        FROM chat_sessions s
-        ORDER BY s.updated_at DESC
-        LIMIT ?
-        """,
-        (limit,),
-    ).fetchall()
+    with db_read() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.id, s.title, s.created_at, s.updated_at,
+                   (SELECT content FROM chat_messages m
+                    WHERE m.session_id = s.id AND m.role = 'user'
+                    ORDER BY m.id ASC LIMIT 1) AS first_user,
+                   (SELECT content FROM chat_messages m
+                    WHERE m.session_id = s.id
+                    ORDER BY m.id DESC LIMIT 1) AS last_msg
+            FROM chat_sessions s
+            ORDER BY s.updated_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
     out = []
     for r in rows:
         title = (r["title"] or "").strip() or _truncate(r["first_user"]) or "New chat"

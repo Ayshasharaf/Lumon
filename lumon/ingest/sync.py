@@ -107,6 +107,9 @@ def rebuild_bm25(index) -> None:
     with open(bm25_corpus_file, "wb") as f:
         pickle.dump(corpus, f)
 
+    from lumon.retrieval.spellcheck import invalidate_vocab_cache
+    invalidate_vocab_cache()
+
 
 class IndexWorker:
     """Background indexing queue — sync runs off request / watcher threads."""

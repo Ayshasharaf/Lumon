@@ -83,7 +83,7 @@ def extract_summary_topic(question: str) -> str | None:
     return None
 
 
-def route(question: str) -> RoutePlan:
+def route_keywords(question: str) -> RoutePlan:
     intent = classify(question)
     if intent == Intent.LIST_FILES:
         return RoutePlan(mode=ChatMode.LIST, intent=intent)
@@ -96,3 +96,8 @@ def route(question: str) -> RoutePlan:
             summary_topic=extract_summary_topic(question),
         )
     return RoutePlan(mode=ChatMode.QA, intent=intent)
+
+
+def route(question: str) -> RoutePlan:
+    """Keyword-based routing (used directly or as LLM fallback)."""
+    return route_keywords(question)

@@ -54,7 +54,8 @@ def load_documents_from_paths(paths: list[str]) -> list[Document]:
         return []
     pdfs = [p for p in paths if p.lower().endswith(".pdf")]
     docxs = [p for p in paths if p.lower().endswith(".docx")]
-    others = [p for p in paths if not p.lower().endswith((".pdf", ".docx"))]
+    xlsxs = [p for p in paths if p.lower().endswith(".xlsx")]
+    others = [p for p in paths if not p.lower().endswith((".pdf", ".docx", ".xlsx"))]
 
     docs: list[Document] = []
     if others:
@@ -63,6 +64,8 @@ def load_documents_from_paths(paths: list[str]) -> list[Document]:
         docs.extend(_load_one_pdf(path))
     for path in docxs:
         docs.extend(_load_one_docx(path))
+    for path in xlsxs:
+        docs.extend(_load_one_xlsx(path))
     for doc in docs:
         _ensure_source_page_metadata(doc)
     return docs
@@ -202,6 +205,94 @@ def _load_one_docx(path: str) -> list[Document]:
             "ocr_used": False,
         },
     )]
+
+
+def _cell_str(value) -> str:
+    if value is None:
+        return ""
+    if hasattr(value, "isoformat"):
+        try:
+            return value.isoformat(sep=" ", timespec="minutes")
+        except TypeError:
+            return value.isoformat()
+    return str(value).strip()
+
+
+def _format_xlsx_sheet(sheet_name: str, rows: list[list[str]]) -> str:
+    lines = [f"Sheet: {sheet_name}"]
+    if not rows:
+        lines.append("(empty sheet)")
+        return "\n".join(lines)
+    header = rows[0]
+    if any(header):
+        lines.append(" | ".join(header))
+        lines.append("-" * min(80, max(20, len(lines[-1]))))
+        data_rows = rows[1:]
+    else:
+        data_rows = rows
+    for row in data_rows:
+        if not any(row):
+            continue
+        lines.append(" | ".join(row))
+    return "\n".join(lines)
+
+
+def _load_one_xlsx(path: str) -> list[Document]:
+    try:
+        from openpyxl import load_workbook
+    except ImportError as e:
+        raise ImportError("Install openpyxl to index Excel files: pip install openpyxl") from e
+
+    basename = os.path.basename(path)
+    rel = _rel_path(path)
+    wb = load_workbook(path, read_only=True, data_only=True)
+    docs: list[Document] = []
+
+    try:
+        for sheet_idx, ws in enumerate(wb.worksheets, start=1):
+            rows: list[list[str]] = []
+            for row in ws.iter_rows(values_only=True):
+                cells = [_cell_str(c) for c in row]
+                if any(cells):
+                    rows.append(cells)
+            text = _format_xlsx_sheet(ws.title, rows)
+            if not rows:
+                text = f"[Empty Excel sheet: {ws.title} in {basename}]"
+            docs.append(Document(
+                text=text,
+                id_=path,
+                metadata={
+                    "file_path": path,
+                    "file_name": basename,
+                    "rel_path": rel,
+                    "collection": _collection_from_rel(rel),
+                    "file_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    "source": basename,
+                    "page": sheet_idx,
+                    "sheet": ws.title,
+                    "ocr_used": False,
+                },
+            ))
+    finally:
+        wb.close()
+
+    if not docs:
+        docs.append(Document(
+            text=f"[No sheets in Excel file: {basename}]",
+            id_=path,
+            metadata={
+                "file_path": path,
+                "file_name": basename,
+                "rel_path": rel,
+                "collection": _collection_from_rel(rel),
+                "file_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "source": basename,
+                "page": 1,
+                "sheet": "",
+                "ocr_used": False,
+            },
+        ))
+    return docs
 
 
 def documents_to_nodes(documents) -> tuple[list[TextNode], dict[str, dict]]:

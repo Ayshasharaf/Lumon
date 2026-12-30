@@ -84,6 +84,24 @@ class DebugHit(BaseModel):
     text_preview: str = ""
 
 
+class QueryDebug(BaseModel):
+    original: str = ""
+    expanded: str = ""
+    spell_corrected: str = ""
+    rewritten: str = ""
+    search_query: str = ""
+    spell_changes: list[str] = Field(default_factory=list)
+    retried: bool = False
+    did_you_mean: list[str] = Field(default_factory=list)
+    empty_hints: list[str] = Field(default_factory=list)
+    empty_reasons: list[str] = Field(default_factory=list)
+    scope_fallback: bool = False
+    multi_queries: list[str] = Field(default_factory=list)
+    agent_steps: list[str] = Field(default_factory=list)
+    tool_steps: list[str] = Field(default_factory=list)
+    topic_shift: bool = False
+
+
 class RetrievalDebug(BaseModel):
     hits: list[DebugHit] = Field(default_factory=list)
     reranked_n: int = 0
@@ -91,6 +109,10 @@ class RetrievalDebug(BaseModel):
     parent_dedup_dropped: int = 0
     retrieve_ms: float = 0.0
     rerank_ms: float = 0.0
+    query: QueryDebug | None = None
+    empty_reasons: list[str] = Field(default_factory=list)
+    empty_hints: list[str] = Field(default_factory=list)
+    did_you_mean: list[str] = Field(default_factory=list)
 
 
 class AskResponse(BaseModel):
