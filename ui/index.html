@@ -12,9 +12,9 @@
     <nav class="rail">
       <div class="rlogo">L</div>
       <span class="sdot" id="sdot" title="Connecting…"></span>
-      <button type="button" class="rbtn active" data-page="chat" title="Chat">&#128172;<span class="tip">Chat</span></button>
-      <button type="button" class="rbtn" data-page="kb" title="Knowledge base">&#128193;<span class="tip">Knowledge base</span></button>
-      <button type="button" class="rbtn" data-page="settings" title="Settings">&#9881;<span class="tip">Settings</span></button>
+      <button type="button" class="rbtn active" data-page="chat" title="Chat"><i class="ti ti-message-circle"></i><span class="tip">Chat</span></button>
+      <button type="button" class="rbtn" data-page="kb" title="Knowledge base"><i class="ti ti-folder"></i><span class="tip">Knowledge base</span></button>
+      <button type="button" class="rbtn" data-page="settings" title="Settings"><i class="ti ti-settings"></i><span class="tip">Settings</span></button>
       <div class="rspacer"></div>
     </nav>
 
@@ -23,40 +23,64 @@
       <div class="topbar">
         <h1>Chat</h1>
         <div class="topbar-actions">
-          <select class="mini" id="chat-collection"><option value="">All collections</option></select>
+          <label class="field-inline">
+            <span class="field-inline-label">Folder</span>
+            <select class="mini" id="chat-collection" title="Client or project folder"><option value="">All documents</option></select>
+          </label>
+          <button type="button" class="btn icon-only" id="open-chats" title="Toggle chats panel"><i class="ti ti-layout-sidebar-left"></i></button>
+          <button type="button" class="btn icon-only" id="open-sources" title="Toggle sources panel"><i class="ti ti-layout-sidebar-right"></i></button>
           <button type="button" class="btn" id="export-chat">Export</button>
         </div>
       </div>
-      <div class="chat-body">
-        <aside class="sessions">
-          <button type="button" class="sess-new" id="sess-new">+ New chat</button>
-          <div id="sessions-list"></div>
-        </aside>
-        <div class="chat-col">
-          <div class="msgs" id="msgs">
-            <div class="welcome" id="welcome">
-              <div class="welcome-icon"><i class="ti ti-sparkles"></i></div>
-              <h2>Ask your documents</h2>
-              <p>Upload files in Knowledge base, then ask anything. All processing stays on your machine.</p>
-              <div class="chips" id="chips"></div>
+      <div class="split-wrap" id="chat-wrap">
+        <div class="chat-body" id="chat-body">
+          <aside class="panel sessions-panel" id="sessions-panel">
+            <div class="panel-head">
+              <span class="panel-title">Chats</span>
+              <button type="button" class="panel-btn" id="sessions-collapse"
+                data-open-title="Show chats" data-close-title="Hide chats"
+                title="Hide chats" aria-expanded="true"><i class="ti ti-chevron-left"></i></button>
+            </div>
+            <div class="panel-body">
+              <button type="button" class="sess-new" id="sess-new">+ New chat</button>
+              <div id="sessions-list"></div>
+            </div>
+          </aside>
+          <div class="resize-v" id="resize-sessions" title="Drag to resize"></div>
+          <div class="chat-col">
+            <div class="msgs" id="msgs">
+              <div class="welcome" id="welcome">
+                <div class="welcome-icon"><i class="ti ti-sparkles"></i></div>
+                <h2>Ask your documents</h2>
+                <p id="welcome-hint">Upload files in Knowledge base, then type your question below.</p>
+              </div>
+            </div>
+            <div class="inputbar">
+              <div class="client-banner hidden" id="client-banner"></div>
+              <div class="stage-row" id="stage-row">
+                <span class="stage-dot"></span>
+                <span id="chat-stage"></span>
+              </div>
+              <div class="inputrow">
+                <textarea id="question" placeholder="Ask about your documents…" rows="1"></textarea>
+                <button type="button" class="sendbtn" id="send" disabled>Send</button>
+              </div>
+              <div class="scoperow" id="scope-row"></div>
             </div>
           </div>
-          <div class="inputbar">
-            <div class="stage-row" id="stage-row">
-              <span class="stage-dot"></span>
-              <span id="chat-stage"></span>
+          <div class="resize-v" id="resize-trace" title="Drag to resize"></div>
+          <aside class="panel trace-panel collapsed" id="trace-panel">
+            <div class="panel-head">
+              <span class="panel-title">Sources</span>
+              <button type="button" class="panel-btn" id="trace-collapse"
+                data-open-title="Show sources" data-close-title="Hide sources"
+                title="Show sources" aria-expanded="false"><i class="ti ti-chevron-right"></i></button>
             </div>
-            <div class="inputrow">
-              <textarea id="question" placeholder="Ask about your documents…" rows="1"></textarea>
-              <button type="button" class="sendbtn" id="send" disabled>Send</button>
+            <div class="panel-body trace-content" id="trace-content">
+              <div class="trace-empty">Send a message to see retrieved passages.</div>
             </div>
-            <div class="scoperow" id="scope-row"></div>
-          </div>
+          </aside>
         </div>
-        <aside class="trace" id="trace-panel">
-          <h3>Retrieval trace</h3>
-          <div class="trace-empty">Send a message to see retrieved chunks.</div>
-        </aside>
       </div>
     </section>
 
@@ -69,16 +93,17 @@
       <div class="kb-toolbar" id="kb-drop">
         <input class="search" id="kb-search" placeholder="Search documents…">
         <select class="mini" id="kb-collection"><option value="">All collections</option></select>
-        <input type="file" id="kb-upload" multiple hidden accept=".pdf,.docx,.txt,.md,.csv,.pptx,.html,.htm">
+        <input type="file" id="kb-upload" multiple hidden accept=".pdf,.docx,.txt,.md,.csv,.pptx,.html,.htm,.xlsx">
         <button type="button" class="btn primary" id="kb-upload-btn">Upload files</button>
       </div>
       <div class="kb-split">
-        <div class="doclist">
+        <div class="doclist panel-flat" id="kb-doclist">
           <table>
-            <thead><tr><th>Document</th><th>Chunks</th><th>Status</th></tr></thead>
+            <thead><tr><th>Document</th><th>Chunks</th><th>Status</th><th></th></tr></thead>
             <tbody id="doc-table-body"></tbody>
           </table>
         </div>
+        <div class="resize-v" id="resize-kb" title="Drag to resize"></div>
         <div class="chunkdetail" id="chunkdetail">
           <div class="kb-empty">Select a document to view chunks.</div>
         </div>
@@ -91,9 +116,14 @@
       <div class="settings-wrap">
         <div id="settings-container"></div>
         <div class="reindexnote hidden" id="reindex-banner"></div>
+        <div class="reindex-progress hidden" id="reindex-progress">
+          <div class="prog-bar"><i id="reindex-bar" style="width:0%"></i></div>
+          <span class="reindex-msg" id="reindex-msg"></span>
+        </div>
         <div class="settings-actions">
           <button type="button" class="btn primary" id="settings-save">Save settings</button>
           <button type="button" class="btn" id="reindex-btn">Re-index all</button>
+          <button type="button" class="btn" id="repair-orphans-btn">Repair orphans</button>
         </div>
       </div>
     </section>

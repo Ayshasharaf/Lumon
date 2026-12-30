@@ -1,4 +1,4 @@
-from lumon.pipeline.enrich import TaskItem, extract_tasks, format_tasks_answer
+from lumon.pipeline.enrich import TaskItem, extract_tasks_regex, format_tasks_answer
 from lumon.models.schemas import Hit
 from lumon.retrieval.query import search_variants
 
@@ -15,7 +15,7 @@ def test_extract_tasks_from_bullet():
         text="- Sarah to prepare the Q3 budget report by March 15\nAssigned to: Sarah",
         source="planning.docx",
     )]
-    tasks = extract_tasks(hits)
+    tasks = extract_tasks_regex(hits)
     assert len(tasks) >= 1
     assert "Sarah" in (tasks[0].assignee or tasks[0].description)
 

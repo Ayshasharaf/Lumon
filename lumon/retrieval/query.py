@@ -26,6 +26,85 @@ _RETRIEVAL_PREFIX_RE = re.compile(
 
 _MIN_LITERAL_LEN = 3
 
+_INSTRUCTION_MARKERS = (
+    "using only documents",
+    "using documents",
+    "draft a ",
+    "draft an ",
+    "ready to paste",
+    "do not include citation",
+    "plain text only",
+    "bullet points",
+    "subject line",
+    "paste into outlook",
+    "whatsapp message",
+    "service-desk ticket",
+    "engineer handover",
+    "format ready",
+)
+
+
+def is_instruction_query(query: str) -> bool:
+    """Long meta-prompts (draft email, handover templates) — search by topic keywords, not full text."""
+    return is_draft_query(query)
+
+
+def is_draft_query(query: str) -> bool:
+    q = query.strip()
+    if not q:
+        return False
+    lower = q.lower()
+    if any(m in lower for m in _INSTRUCTION_MARKERS):
+        return True
+    short_draft = (
+        "draft a professional client email",
+        "draft a short whatsapp",
+        "draft a service-desk ticket",
+        "create an engineer handover",
+    )
+    return any(s in lower for s in short_draft)
+
+
+def session_display_title(question: str, *, label: str | None = None) -> str:
+    """Short sidebar title — preset labels instead of full instruction text."""
+    if label and label.strip():
+        return label.strip()[:60]
+    q = question.strip()
+    if not q:
+        return "New chat"
+    lower = q.lower()
+    if "whatsapp" in lower:
+        return "WhatsApp update"
+    if "handover" in lower:
+        return "Engineer handover"
+    if "ticket" in lower or "incident" in lower:
+        return "Service ticket"
+    if "draft" in lower and "email" in lower:
+        return "Draft client email"
+    if "action item" in lower or ("tasks" in lower and "deadline" in lower):
+        return "Action items"
+    if "meeting" in lower and ("recap" in lower or "follow-up" in lower or "decisions" in lower):
+        return "Meeting recap"
+    if "summarize" in lower or "summarise" in lower:
+        return "Summary"
+    if "list" in lower and "file" in lower:
+        return "File list"
+    line = q.split("\n", 1)[0].strip()
+    if len(line) > 52:
+        return line[:49] + "…"
+    return line
+
+
+def focus_query_for_retrieval(query: str) -> str:
+    """Extract searchable keywords from instruction-style or conversational queries."""
+    q = normalize_retrieval_query(query.strip())
+    if not q:
+        return q
+    words = content_words(q)
+    if len(words) >= 2:
+        return " ".join(words)
+    return q
+
 
 def compact_alnum(text: str) -> str:
     """Lowercase alphanumeric-only form: 'meet up' and 'meet-up' -> 'meetup'."""

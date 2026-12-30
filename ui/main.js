@@ -5,17 +5,19 @@ import { navigate } from './nav.js';
 import { initChat, onHealthChange, loadSessions, populateCollections, refreshScopeRow } from './pages/chat.js';
 import { initKnowledgeBase, loadFiles } from './pages/knowledge-base.js';
 import { initSettings, loadSettings } from './pages/settings.js';
-
-const dot = document.getElementById('sdot');
+import { initKbPanels } from './components/split-panels.js';
 
 function applyHealth(body) {
   const status = body?.status || 'offline';
   state.healthStatus = status;
-  if (status === 'ready') dot.className = 'sdot on';
-  else if (status === 'indexing') dot.className = 'sdot indexing';
-  else if (status === 'degraded') dot.className = 'sdot loading';
-  else dot.className = 'sdot';
-  dot.title = status === 'ready' ? 'Ready' : status === 'indexing' ? 'Indexing…' : status;
+  const dot = document.getElementById('sdot');
+  if (dot) {
+    if (status === 'ready') dot.className = 'sdot on';
+    else if (status === 'indexing') dot.className = 'sdot indexing';
+    else if (status === 'degraded') dot.className = 'sdot loading';
+    else dot.className = 'sdot';
+    dot.title = status === 'ready' ? 'Ready' : status === 'indexing' ? 'Indexing…' : status;
+  }
   onHealthChange(status);
 }
 
@@ -34,14 +36,16 @@ async function health() {
   }
 }
 
-async function initNav() {
-  document.querySelectorAll('.rbtn[data-page]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      navigate(btn.dataset.page);
-      if (btn.dataset.page === 'settings') loadSettings();
-      if (btn.dataset.page === 'kb') loadFiles();
-      if (btn.dataset.page === 'chat') loadSessions();
-    });
+function initNav() {
+  document.addEventListener('click', e => {
+    const btn = e.target.closest('.rbtn[data-page]');
+    if (!btn) return;
+    e.preventDefault();
+    const page = btn.dataset.page;
+    navigate(page);
+    if (page === 'settings') loadSettings();
+    if (page === 'kb') loadFiles();
+    if (page === 'chat') loadSessions();
   });
 }
 
@@ -52,12 +56,21 @@ async function initCollections() {
   } catch { /* ignore */ }
 }
 
-initToast();
-initNav();
-initChat();
-initKnowledgeBase();
-initSettings();
-navigate('chat');
-health();
-loadSettings().then(() => refreshScopeRow());
-initCollections();
+function boot() {
+  try { initToast(); } catch (e) { console.error('Lumon: toast init failed', e); }
+  try { initNav(); } catch (e) { console.error('Lumon: nav init failed', e); }
+  try { initChat(); } catch (e) { console.error('Lumon: chat init failed', e); }
+  try { initKnowledgeBase(); } catch (e) { console.error('Lumon: kb init failed', e); }
+  try { initKbPanels(); } catch (e) { console.error('Lumon: kb panels init failed', e); }
+  try { initSettings(); } catch (e) { console.error('Lumon: settings init failed', e); }
+  navigate('chat');
+  health();
+  loadSettings().then(() => refreshScopeRow()).catch(() => {});
+  initCollections();
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', boot);
+} else {
+  boot();
+}

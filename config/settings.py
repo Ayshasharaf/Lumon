@@ -50,7 +50,7 @@ class Settings:
     rrf_max: int = 24
     rerank_input_cap: int = 15
     rerank_top_k: int = 6
-    rerank_min_score: float = 0.15
+    rerank_min_score: float = 0.08
     dedup_similarity_threshold: float = 0.85
 
     # OCR (local Tesseract — optional)
@@ -70,13 +70,27 @@ class Settings:
     llm_timeout: float = 600.0
     llm_call_timeout: float = 30.0
     llm_context_window: int = 8192
-    llm_max_tokens: int = 512
+    llm_max_tokens: int = 2048
     llm_temperature: float = 0.1
     embed_device: str = ""
     embed_batch_size: int = 0
 
     # Memory
-    memory_token_limit: int = 400
+    memory_token_limit: int = 1200
+
+    # Query quality
+    spellcheck_enabled: bool = True
+    query_rewrite_enabled: bool = True
+    reretrieval_enabled: bool = True
+    llm_intent_router_enabled: bool = True
+    scope_fallback_enabled: bool = True
+    multi_query_enabled: bool = True
+    llm_task_extraction_enabled: bool = False
+    agentic_retrieval_enabled: bool = True
+    agentic_tools_enabled: bool = True
+    agentic_max_steps: int = 3
+    cross_session_memory_enabled: bool = True
+    cross_session_min_score: float = 0.55
 
     def __post_init__(self) -> None:
         self.refresh_paths()
@@ -97,6 +111,18 @@ class Settings:
         self.llm_temperature = _float("LLM_TEMPERATURE", self.llm_temperature)
         self.rerank_min_score = _float("RERANK_MIN_SCORE", self.rerank_min_score)
         self.memory_token_limit = max(200, _int("MEMORY_TOKEN_LIMIT", self.memory_token_limit))
+        self.spellcheck_enabled = os.getenv("SPELLCHECK_ENABLED", str(self.spellcheck_enabled)).strip().lower() in ("1", "true", "yes")
+        self.query_rewrite_enabled = os.getenv("QUERY_REWRITE_ENABLED", str(self.query_rewrite_enabled)).strip().lower() in ("1", "true", "yes")
+        self.reretrieval_enabled = os.getenv("RERETRIEVAL_ENABLED", str(self.reretrieval_enabled)).strip().lower() in ("1", "true", "yes")
+        self.llm_intent_router_enabled = os.getenv("LLM_INTENT_ROUTER_ENABLED", str(self.llm_intent_router_enabled)).strip().lower() in ("1", "true", "yes")
+        self.scope_fallback_enabled = os.getenv("SCOPE_FALLBACK_ENABLED", str(self.scope_fallback_enabled)).strip().lower() in ("1", "true", "yes")
+        self.multi_query_enabled = os.getenv("MULTI_QUERY_ENABLED", str(self.multi_query_enabled)).strip().lower() in ("1", "true", "yes")
+        self.llm_task_extraction_enabled = os.getenv("LLM_TASK_EXTRACTION_ENABLED", str(self.llm_task_extraction_enabled)).strip().lower() in ("1", "true", "yes")
+        self.agentic_retrieval_enabled = os.getenv("AGENTIC_RETRIEVAL_ENABLED", str(self.agentic_retrieval_enabled)).strip().lower() in ("1", "true", "yes")
+        self.agentic_tools_enabled = os.getenv("AGENTIC_TOOLS_ENABLED", str(self.agentic_tools_enabled)).strip().lower() in ("1", "true", "yes")
+        self.agentic_max_steps = max(1, _int("AGENTIC_MAX_STEPS", self.agentic_max_steps))
+        self.cross_session_memory_enabled = os.getenv("CROSS_SESSION_MEMORY_ENABLED", str(self.cross_session_memory_enabled)).strip().lower() in ("1", "true", "yes")
+        self.cross_session_min_score = _float("CROSS_SESSION_MIN_SCORE", self.cross_session_min_score)
         self.vector_top_k = max(5, _int("VECTOR_TOP_K", self.vector_top_k))
         self.bm25_top_n = max(5, _int("BM25_TOP_N", self.bm25_top_n))
         self.rerank_top_k = max(1, _int("RERANK_TOP_K", self.rerank_top_k))
@@ -122,6 +148,12 @@ class Settings:
                 continue
             if defn.key == "embed_batch_size" and int(val) <= 0:
                 continue
+            if defn.key in ("ocr_enabled", "spellcheck_enabled", "query_rewrite_enabled", "reretrieval_enabled",
+                            "llm_intent_router_enabled", "scope_fallback_enabled", "multi_query_enabled",
+                            "llm_task_extraction_enabled", "agentic_retrieval_enabled",
+                            "agentic_tools_enabled", "cross_session_memory_enabled"):
+                if isinstance(val, str):
+                    val = val.lower() in ("true", "1", "yes")
             setattr(self, defn.key, val)
 
         for env_key, attr, as_int in (

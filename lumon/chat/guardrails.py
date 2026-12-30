@@ -43,6 +43,7 @@ _ALLOWED_WITHOUT_CITATION = (
 )
 
 _CITATION_RE = re.compile(r"\[[^\]]+\]", re.IGNORECASE)
+_PERCENT_RE = re.compile(r"(?<!\w)(\d+(?:\.\d+)?)\s*(?:%|percent)(?!\w)", re.IGNORECASE)
 
 _GROUNDED_INTENTS = frozenset({Intent.QA, Intent.SUMMARIZE})
 
@@ -52,11 +53,19 @@ def is_prompt_injection(question: str) -> bool:
     return any(marker in q for marker in _INJECTION_MARKERS)
 
 
+def _percent_values(text: str) -> set[str]:
+    return {
+        value.rstrip("0").rstrip(".") if "." in value else value
+        for value in _PERCENT_RE.findall(text)
+    }
+
+
 def is_grounded_answer(
     answer: str,
     intent: Intent,
     *,
     source_files: list[str] | None = None,
+    context: str | None = None,
 ) -> bool:
     if intent not in _GROUNDED_INTENTS:
         return True
@@ -65,6 +74,12 @@ def is_grounded_answer(
 
     if any(phrase in text for phrase in _ALLOWED_WITHOUT_CITATION):
         return True
+
+    answer_percentages = _percent_values(answer)
+    if answer_percentages:
+        context_percentages = _percent_values(context or "")
+        if not context or not answer_percentages.issubset(context_percentages):
+            return False
 
     if _CITATION_RE.search(answer):
         return True

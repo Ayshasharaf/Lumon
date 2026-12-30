@@ -1,6 +1,29 @@
+function uuid() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = (Math.random() * 16) | 0;
+    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
+
+function readStore(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStore(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch { /* private mode / blocked */ }
+}
+
 export const state = {
-  sessionId: localStorage.getItem('lumon_session') || crypto.randomUUID(),
-  scopeFiles: new Set(),
+  sessionId: readStore('lumon_session') || uuid(),
   scopeCollection: '',
   settingsData: null,
   settingsSnapshot: null,
@@ -11,15 +34,15 @@ export const state = {
   kbPendingOpen: null,
   healthStatus: 'offline',
   selectedDoc: null,
-  pollTimer: null,
+  collections: [],
 };
 
 export function persistSession() {
-  localStorage.setItem('lumon_session', state.sessionId);
+  writeStore('lumon_session', state.sessionId);
 }
 
 export function newSession() {
-  state.sessionId = crypto.randomUUID();
+  state.sessionId = uuid();
   persistSession();
 }
 
@@ -32,9 +55,3 @@ export const SETTINGS_SECTIONS = {
   chunking: ['chunking', 'ocr'],
   retrieval: ['embedding', 'reranker', 'retrieval'],
 };
-
-export const SUGGESTIONS = [
-  'What tasks are in my documents?',
-  'Summarize the main topics',
-  'List my files',
-];

@@ -15,6 +15,7 @@ from config.settings import settings
 from lumon.db.metadata import files_for_tags
 from lumon.models.schemas import Hit, text_id
 from lumon.retrieval.query import compact_alnum, literal_match, literal_terms, search_variants
+from lumon.retrieval.stats import RetrievalStats
 
 log = structlog.get_logger(__name__)
 
@@ -146,6 +147,7 @@ class HybridRetriever:
         self._node_map: dict | None = None
         self.reranker_loaded = False
         self.last_rerank_input_n = 0
+        self.last_stats = RetrievalStats()
         self._load_bm25()
         self._load_reranker()
 
@@ -203,6 +205,7 @@ class HybridRetriever:
     ) -> tuple[list[Hit], float, float, int]:
         limit = top_k if top_k is not None else settings.rerank_top_k
         t0 = time.perf_counter()
+        self.last_stats = RetrievalStats()
 
         scope_basenames: set[str] = set()
         scope_relpaths: set[str] = set()
@@ -238,11 +241,14 @@ class HybridRetriever:
         merged = self._rrf_merge(vec_hits, bm25_hits, literal_hits)
         if not merged:
             self.last_rerank_input_n = 0
+            self.last_stats.no_candidates = True
             return [], 0.0, 0.0, 0
 
         merged = self._attach_metadata(merged, self._get_node_map(index))
+        self.last_stats.candidates_before_scope = len(merged)
 
         if source_filter or scope_basenames or scope_relpaths or scope_collection:
+            before_scope = len(merged)
             merged = self._apply_scope(
                 merged,
                 source_filter=source_filter,
@@ -252,6 +258,9 @@ class HybridRetriever:
             )
             if not merged:
                 self.last_rerank_input_n = 0
+                self.last_stats.scope_excluded_all = before_scope > 0
+                if not self.last_stats.scope_excluded_all:
+                    self.last_stats.no_candidates = True
                 return [], (time.perf_counter() - t0) * 1000.0, 0.0, 0
 
         rrf_top = merged[0] if merged else None
@@ -271,12 +280,14 @@ class HybridRetriever:
         )
         rerank_input = _dedupe_parents_for_rerank(pool)[:settings.rerank_input_cap]
         self.last_rerank_input_n = len(rerank_input)
+        self.last_stats.rerank_candidates = len(rerank_input)
 
         retrieve_ms = (time.perf_counter() - t0) * 1000.0
         hits, rerank_ms, reranked_n = self._rerank(
             query, rerank_input, limit,
             fallback=rrf_top,
             rerank_input_n=self.last_rerank_input_n,
+            stats=self.last_stats,
         )
         return hits, retrieve_ms, rerank_ms, reranked_n
 
@@ -468,6 +479,7 @@ class HybridRetriever:
         fallback: Hit | None = None,
         *,
         rerank_input_n: int = 0,
+        stats: RetrievalStats | None = None,
     ) -> tuple[list[Hit], float, int]:
         del fallback
         reranked_n = len(hits)
@@ -500,10 +512,27 @@ class HybridRetriever:
             reverse=True,
         )
 
+        if stats is not None and scored:
+            stats.best_rerank_score = scored[0].score
+
         kept = strong_literal + [h for h in scored if h.score >= settings.rerank_min_score]
         kept = kept[:top_k]
         if kept:
             return kept, rerank_ms, reranked_n
+
+        if stats is not None and scored and not strong_literal:
+            stats.rerank_gate_rejected = True
+
+        # Soft fallback — weak matches beat empty retrieval (common with short queries).
+        if scored:
+            soft = strong_literal + scored[:top_k]
+            log.info(
+                "rerank_soft_fallback",
+                best_score=round(scored[0].score, 4),
+                min_score=settings.rerank_min_score,
+                returned=len(soft[:top_k]),
+            )
+            return soft[:top_k], rerank_ms, reranked_n
 
         log.warning(
             "rerank_no_confident_hits",

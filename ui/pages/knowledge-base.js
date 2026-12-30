@@ -2,6 +2,7 @@ import * as api from '../api.js';
 import { state } from '../state.js';
 import { esc } from '../components/markdown.js';
 import { toast } from '../components/toast.js';
+import { askAboutFile } from '../actions.js';
 
 let docTableBody, chunkDetail, searchEl, filterEl, uploadInput, kbSub;
 let pollTimer = null;
@@ -120,7 +121,7 @@ function renderDocTable() {
   });
 
   if (!visible.length) {
-    docTableBody.innerHTML = `<tr><td colspan="3" class="kb-empty-cell">No documents yet. Upload files above.</td></tr>`;
+    docTableBody.innerHTML = `<tr><td colspan="4" class="kb-empty-cell">No documents yet. Upload files above.</td></tr>`;
     return;
   }
 
@@ -129,12 +130,32 @@ function renderDocTable() {
       <td><div class="fname"><div class="ficon">${esc(fileIconExt(f.name))}</div>${esc(f.name.split('/').pop())}</div></td>
       <td class="badge">${f.chunk_count || '—'}</td>
       <td>${statusCell(f)}</td>
+      <td><div class="kb-actions">
+        <button type="button" class="kb-act" data-ask="${esc(f.name)}" title="Ask about this file">Ask</button>
+        <button type="button" class="kb-act danger" data-del="${esc(f.name)}" title="Remove from index">Remove</button>
+      </div></td>
     </tr>`).join('');
 
   docTableBody.querySelectorAll('.doc-row').forEach(row => {
     row.addEventListener('click', e => {
-      if (e.target.closest('.retry-btn')) return;
+      if (e.target.closest('.retry-btn, .kb-act')) return;
       openDoc(row.dataset.name);
+    });
+  });
+  docTableBody.querySelectorAll('[data-ask]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      if (btn.closest('tr')?.querySelector('.status-proc')) {
+        toast('Wait until indexing finishes', 'err');
+        return;
+      }
+      askAboutFile(btn.dataset.ask);
+    });
+  });
+  docTableBody.querySelectorAll('[data-del]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      deleteDoc(btn.dataset.del);
     });
   });
   docTableBody.querySelectorAll('.retry-btn').forEach(btn => {
@@ -226,10 +247,9 @@ export function checkBatchComplete(files) {
 }
 
 export async function deleteDoc(name) {
-  if (!confirm(`Remove "${name}"?`)) return;
+  if (!confirm(`Remove "${name.split('/').pop()}" from the knowledge base?`)) return;
   try {
     const d = await api.deleteFile(name);
-    state.scopeFiles.delete(name);
     if (state.selectedDoc === name) {
       state.selectedDoc = null;
       chunkDetail.innerHTML = '<div class="kb-empty">Select a document to view chunks.</div>';
@@ -239,8 +259,4 @@ export async function deleteDoc(name) {
   } catch (e) {
     toast(e.message, 'err');
   }
-}
-
-export function populateChatCollections(collections) {
-  return collections;
 }

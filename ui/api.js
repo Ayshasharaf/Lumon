@@ -64,6 +64,23 @@ export async function reindexAll() {
   return parseJson(await fetch(`${API}/settings/reindex`, { method: 'POST' }));
 }
 
+export function reindexStream(onEvent) {
+  const es = new EventSource(`${API}/settings/reindex/stream`);
+  es.onmessage = (e) => {
+    try {
+      const data = JSON.parse(e.data);
+      onEvent(data);
+      if (data.status === 'done' || data.status === 'error') es.close();
+    } catch { /* ignore */ }
+  };
+  es.onerror = () => es.close();
+  return es;
+}
+
+export async function repairOrphans() {
+  return parseJson(await fetch(`${API}/settings/repair-orphans`, { method: 'POST' }));
+}
+
 export async function getChatSessions(limit = 30) {
   return parseJson(await fetch(`${API}/chat/sessions?limit=${limit}`));
 }
@@ -104,4 +121,18 @@ export function askStream(body, { enrich = false } = {}) {
   });
 }
 
-export { API };
+export async function getLlmModels(baseUrl, apiKey) {
+  const params = new URLSearchParams();
+  if (baseUrl) params.set('base_url', baseUrl);
+  if (apiKey) params.set('api_key', apiKey);
+  const qs = params.toString();
+  return parseJson(await fetch(`${API}/settings/llm/models${qs ? `?${qs}` : ''}`));
+}
+
+export async function testLlmConnection({ llm_base_url, llm_api_key, llm_model } = {}) {
+  return parseJson(await fetch(`${API}/settings/llm/test`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ llm_base_url, llm_api_key, llm_model }),
+  }));
+}

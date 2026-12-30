@@ -10,13 +10,6 @@ _memories: dict[str, ConversationMemory] = {}
 def get_memory(session_id: str) -> ConversationMemory:
     if session_id not in _memories:
         mem = ConversationMemory()
-        for turn in get_session_messages(session_id):
-            if turn["role"] == "user":
-                mem.update(turn["content"])
-            if turn["role"] in ("user", "assistant"):
-                if turn["role"] == "user":
-                    # Pairs restored on assistant turns
-                    pass
         _restore_buffer(mem, session_id)
         _memories[session_id] = mem
     return _memories[session_id]
@@ -49,6 +42,11 @@ def persist_turn(
     sources: list | None = None,
     metadata: dict | None = None,
     debug: dict | None = None,
+    session_label: str | None = None,
 ) -> None:
     ensure_session(session_id)
-    add_message(session_id, role, content, sources=sources, metadata=metadata, debug=debug)
+    add_message(
+        session_id, role, content,
+        sources=sources, metadata=metadata, debug=debug,
+        session_label=session_label,
+    )

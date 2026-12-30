@@ -16,3 +16,13 @@ testenv/
 *.pyo
 *.pyd
 .Python
+
+# Local machine and editor files
+.DS_Store
+.idea/
+.vscode/
+
+# Local documentation files
+ARCHITECTURE.md
+CODEBASE.md
+LIMITATIONS.md

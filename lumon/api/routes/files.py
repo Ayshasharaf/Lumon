@@ -16,7 +16,7 @@ from lumon.ingest.sync import load_parents
 router = APIRouter()
 
 _MAX_UPLOAD_MB = 50
-_ALLOWED_EXT = {".pdf", ".docx", ".txt", ".md", ".csv", ".pptx", ".html", ".htm"}
+_ALLOWED_EXT = {".pdf", ".docx", ".txt", ".md", ".csv", ".pptx", ".html", ".htm", ".xlsx"}
 
 
 def _safe_path(filename: str, *, subfolder: str = "") -> str:
